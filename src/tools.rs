@@ -4274,8 +4274,9 @@ impl Job {
         // [f5]: hold the SHARED side of the per-home setup lock across the whole attempt — the probe,
         // the child's lifetime, and the switch guard — so a setup swap (which takes the exclusive side
         // of the same lock) cannot rename the home out from under this review. Concurrent reviews
-        // coexist (all shared); a setup in progress refuses the review until it completes. Ambient has
-        // no profile home and is never locked.
+        // coexist (all shared), and so does an authorize-only setup, which also holds it shared
+        // (#228); only a setup that provisions, re-logs in or recovers the home holds it exclusively
+        // and refuses the review until it completes. Ambient has no profile home and is never locked.
         let _home_lock = if let Some(start) = &authorized_start {
             match crate::setup::acquire_review_home_lock(&start.home) {
                 Ok(lock) => lock,

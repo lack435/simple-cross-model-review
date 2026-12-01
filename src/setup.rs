@@ -3,11 +3,15 @@
 //! Setting up a profile (authorizing it, provisioning its home, or re-logging it in) mutates
 //! per-machine state that concurrent setups — in one server or across separate server processes —
 //! must not race on. So each setup runs inside a [`SetupSession`] holding an **OS-level, cross-process
-//! exclusive lock keyed by the effective home** ([`crate::session::ExclusiveLock`], released even if
-//! the process dies), and records a small **provisional marker** that a setup is (or was) in progress.
-//! If a prior setup died mid-flight, the next one to take the lock finds and clears that marker.
+//! exclusive setup lock keyed by the effective home** ([`crate::session::ExclusiveLock`], released even
+//! if the process dies). Steps that rename or repair the home additionally take the **home lock**
+//! exclusively — the file every review of that home holds shared — and record a small **provisional
+//! marker** (the journal) that such a step is (or was) in progress. If a prior setup died mid-flight,
+//! the next one to take the locks finds and recovers that marker. Only those steps contend with
+//! reviews; authorize-only does not (#228).
 //!
-//! **Operations.** Authorize-only touches no credential state (lock + marker only). First-provision and
+//! **Operations.** Authorize-only touches no credential state (setup lock plus the shared side of
+//! the home lock, which reviews also hold). First-provision and
 //! re-login drive a vendor login into a nonce-named **staging** dir (created `FILE_CREATE`-exclusive —
 //! the ownership proof), verify + confirm identity while holding its handle, then **no-replace** rename
 //! it into place; re-login moves the existing home aside to `.old-<nonce>` first. Every filesystem step
@@ -59,8 +63,10 @@ const SHARED_LOCK_WAIT: Duration = Duration::from_secs(10);
 ///
 /// Held across the whole review attempt so a setup swap (which takes the *exclusive* side of the very
 /// same lock file) cannot rename the home out from under a live review. Contends on
-/// `{base}/auth/setup-{home_key}.lock` — the exact path [`SetupSession`] locks — so review-vs-setup of
-/// one profile mutually exclude, while concurrent reviews (all shared) coexist.
+/// `{base}/auth/setup-{home_key}.lock` — the home lock [`SetupSession::lock_home`] takes before
+/// recovery or provisioning — so a review and a home swap of one profile mutually exclude, while
+/// concurrent reviews (all shared) coexist. Authorize-only setup takes only the shared side
+/// ([`SetupSession::share_home`]), so it coexists with reviews too (#228).
 ///
 /// `Ok(None)` **only** when no profile base is resolvable (nothing to contend with — proceed unlocked,
 /// exactly as before this feature). Every other error propagates (f7): a lock we cannot set up must
@@ -144,59 +150,166 @@ enum Recovery {
     Retain,
 }
 
-/// A live setup: holds the per-home exclusive lock and owns the journal/marker for its lifetime.
-/// Dropping it without [`commit`](Self::commit) clears the marker; the lock releases with it.
+/// Why a setup could not start or proceed. Each case gets its own caller-facing message (#228): a real
+/// concurrent setup is named, and reviews holding the profile home are not misreported as a setup.
+#[derive(Debug)]
+pub enum BeginError {
+    /// Another setup of this profile holds the lock, with its holder record when that is readable. A
+    /// setup from a cross-review that predates the separate setup lock has no record.
+    SetupInProgress(Option<SetupHolder>),
+    /// Reviews hold the shared side of the profile-home lock, and this step needs it exclusively
+    /// because it replaces or repairs the profile home.
+    ReviewsRunning,
+    Io(io::Error),
+}
+
+impl From<io::Error> for BeginError {
+    fn from(e: io::Error) -> Self {
+        BeginError::Io(e)
+    }
+}
+
+/// Who holds a setup, recorded beside the setup lock so a refused caller can be told (#228). Purely
+/// diagnostic: the lock, not this file, is what excludes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetupHolder {
+    pub pid: u32,
+    pub started_unix: u64,
+    #[serde(default)]
+    pub launch_root: String,
+}
+
+/// A live setup of one profile home.
+///
+/// It holds two OS-level locks keyed by the effective home (#228):
+///
+/// - the **setup lock** (`setup-{key}.serial.lock`), always, from [`begin`](Self::begin) to drop. Only
+///   setups take it, so two setups of one home exclude each other while reviews never contend on it;
+/// - the **home lock** (`setup-{key}.lock`, the file whose shared side every review of this home holds
+///   across its attempt, [f5]), exclusively, only once a step will rename or repair the home: crash
+///   recovery of a provisioning journal, and provisioning itself ([`lock_home`](Self::lock_home)).
+///   Authorize-only takes only its *shared* side ([`share_home`](Self::share_home)), like a review,
+///   so it neither waits for running reviews nor blocks new ones.
+///
+/// The home lock keeps its old file name on purpose: a cross-review that predates the split takes
+/// that same file for both its reviews and its setups, so the two versions still exclude each other
+/// wherever the profile home itself is at stake.
+///
+/// The journal/marker is written only by steps that hold the home lock, and only a session that wrote
+/// it clears it, so an authorize-only setup never touches a journal another process owns.
 pub struct SetupSession {
-    _lock: ExclusiveLock,
+    _setup_lock: ExclusiveLock,
+    home_lock: Option<ExclusiveLock>,
+    home_shared: Option<crate::session::SharedLock>,
+    home_lock_path: PathBuf,
+    holder_path: PathBuf,
     marker_path: PathBuf,
     holder_nonce: String,
+    wait: Duration,
     committed: bool,
     /// Once a provisioning run has WAL'd created state, an uncommitted drop must **leave** the journal
     /// so the next `begin` recovers it, rather than clearing it and stranding a staging/swapped dir.
     armed: bool,
+    /// Whether this session wrote the marker, and so owns clearing it.
+    marker_written: bool,
 }
 
 impl SetupSession {
-    /// Acquire the exclusive setup lock for `effective_home` under `base`, **run recovery** on any
-    /// journal a crashed prior run left behind, then write a fresh in-progress marker.
+    /// [`begin_for`](Self::begin_for) with no launch root recorded (tests).
+    #[cfg(test)]
+    pub fn begin(base: &Path, effective_home: &Path) -> Result<Self, BeginError> {
+        Self::begin_with_wait(base, effective_home, None, SETUP_LOCK_WAIT)
+    }
+
+    /// Acquire the setup lock for `effective_home` under `base`, record this process as its holder,
+    /// and **run recovery** on any journal a crashed prior run left behind.
     ///
     /// Recovery runs here, **before** the caller classifies the operation, so an interrupted swap
     /// (which can leave `home` absent) is repaired before first-provision/re-login is chosen (f-r2.4).
-    /// Fails with [`io::ErrorKind::WouldBlock`] if another live setup holds the lock, or with a plain
-    /// error if a prior run left the profile in a state needing manual review (recovery retained it).
-    pub fn begin(base: &Path, effective_home: &Path) -> io::Result<Self> {
-        Self::begin_with_wait(base, effective_home, SETUP_LOCK_WAIT)
+    /// It takes the home lock first, since recovery may rename or quarantine the home. Fails with
+    /// [`BeginError::SetupInProgress`] if another live setup holds a lock, [`BeginError::ReviewsRunning`]
+    /// if recovery is needed while reviews hold the home, or a plain error if a prior run left the
+    /// profile in a state needing manual review (recovery retained it).
+    pub fn begin_for(
+        base: &Path,
+        effective_home: &Path,
+        launch_root: &Path,
+    ) -> Result<Self, BeginError> {
+        Self::begin_with_wait(base, effective_home, Some(launch_root), SETUP_LOCK_WAIT)
     }
 
-    fn begin_with_wait(base: &Path, effective_home: &Path, wait: Duration) -> io::Result<Self> {
-        // The lock and journal live in the store's secured `auth` directory, so another user cannot
+    fn begin_with_wait(
+        base: &Path,
+        effective_home: &Path,
+        launch_root: Option<&Path>,
+        wait: Duration,
+    ) -> Result<Self, BeginError> {
+        // The locks and journal live in the store's secured `auth` directory, so another user cannot
         // create or tamper with them. Ensure it exists and is locked down first.
         std::fs::create_dir_all(base)?;
         let auth = base.join("auth");
         let _dir = crate::winsec::create_secured_dir(&auth)?;
 
         let key = home_key(effective_home);
-        let lock_path = auth.join(format!("setup-{key}.lock"));
-        let marker_path = auth.join(format!("setup-{key}.marker"));
+        let holder_path = auth.join(format!("setup-{key}.holder.json"));
 
-        // Acquire the exclusive lock. Holding it means no other *live* setup of this home is running.
-        let lock = ExclusiveLock::acquire(&lock_path, wait)?;
+        // Holding the setup lock means no other *live* setup of this home (from a cross-review that
+        // has the split) is running.
+        let setup_lock =
+            match ExclusiveLock::acquire(&auth.join(format!("setup-{key}.serial.lock")), wait) {
+                Ok(lock) => lock,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(BeginError::SetupInProgress(read_holder(&holder_path)));
+                }
+                Err(e) => return Err(e.into()),
+            };
 
-        // Any journal present is from a prior run that died or exited without clearing it (a live run
-        // would still hold the lock we just took). A **corrupt** journal is not treated as absent (f2):
-        // `read_journal` errors, and we refuse rather than skip recovery and overwrite real state.
-        let found = read_journal(&marker_path).map_err(|e| {
-            io::Error::other(format!(
-                "a previous setup of {} left a journal that could not be read ({e}); inspect the \
-                 profile directory and remove {} once resolved",
-                effective_home.display(),
-                marker_path.display(),
-            ))
-        })?;
-        if let Some(journal) = found {
-            match recover(base, &marker_path, &journal)? {
+        let holder_nonce = crate::digest::random_hex_token(16)
+            .ok_or_else(|| io::Error::other("could not generate a setup nonce"))?;
+        let mut session = Self {
+            _setup_lock: setup_lock,
+            home_lock: None,
+            home_shared: None,
+            home_lock_path: auth.join(format!("setup-{key}.lock")),
+            holder_path,
+            marker_path: auth.join(format!("setup-{key}.marker")),
+            holder_nonce,
+            wait,
+            committed: false,
+            armed: false,
+            marker_written: false,
+        };
+        session.write_holder(launch_root);
+
+        // Any journal present is from a prior run that died or exited without clearing it, or from a
+        // live setup in a cross-review that predates the split — which holds the home lock, so
+        // `lock_home` refuses rather than recovering over it. A **corrupt** journal is not treated as
+        // absent (f2): `read_journal` errors, and we refuse rather than skip recovery and overwrite
+        // real state.
+        let read = |session: &Self| {
+            read_journal(&session.marker_path).map_err(|e| {
+                io::Error::other(format!(
+                    "a previous setup of {} left a journal that could not be read ({e}); inspect \
+                     the profile directory and remove {} once resolved",
+                    effective_home.display(),
+                    session.marker_path.display(),
+                ))
+            })
+        };
+        if read(&session)?.is_some() {
+            session.acquire_home_exclusive()?;
+            // Re-read under the home lock: an older setup may have advanced (or cleared) the journal
+            // while we waited for it, and recovery must act on the current record, not a stale one.
+            let Some(journal) = read(&session)? else {
+                session.home_lock = None;
+                return Ok(session);
+            };
+            match recover(base, &session.marker_path, &journal)? {
                 Recovery::Clear => {
-                    let _ = remove_if_present(&marker_path);
+                    let _ = remove_if_present(&session.marker_path);
+                    // Release the home again: authorize-only must not hold off reviews for its whole
+                    // approval wait. Provisioning re-takes it; the setup lock stays held throughout.
+                    session.home_lock = None;
                 }
                 Recovery::Retain => {
                     return Err(io::Error::other(format!(
@@ -204,29 +317,97 @@ impl SetupSession {
                          the profile directory and any '.rejected-*' sibling, then remove {} to \
                          retry",
                         effective_home.display(),
-                        marker_path.display(),
-                    )));
+                        session.marker_path.display(),
+                    ))
+                    .into());
                 }
             }
         }
-
-        let holder_nonce = crate::digest::random_hex_token(16)
-            .ok_or_else(|| io::Error::other("could not generate a setup nonce"))?;
-        let session = Self {
-            _lock: lock,
-            marker_path,
-            holder_nonce,
-            committed: false,
-            armed: false,
-        };
-        // The initial in-progress journal: an authorize-only placeholder (creates nothing). The
-        // provisioning flow overwrites it with FirstProvision/Relogin journals as it advances.
-        session.write_journal(&session.blank_journal(effective_home, Operation::AuthorizeOnly))?;
         Ok(session)
     }
 
+    /// Take the **shared** side of the home lock for authorize-only, which reads the home's identity
+    /// and authorizes it but changes nothing. Shared coexists with running reviews, so they do not
+    /// block it (#228), while it still excludes an exclusive home swap by a cross-review that predates
+    /// the split, which would otherwise replace the home between the identity probe and the allowlist
+    /// write. Held until the session drops.
+    pub fn share_home(&mut self) -> Result<(), BeginError> {
+        if self.home_lock.is_some() || self.home_shared.is_some() {
+            return Ok(());
+        }
+        match crate::session::SharedLock::acquire(&self.home_lock_path, self.wait) {
+            Ok(lock) => {
+                self.home_shared = Some(lock);
+                self.refuse_foreign_journal()
+            }
+            // Only an exclusive holder blocks a shared acquire: a setup from an older cross-review.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Err(BeginError::SetupInProgress(None))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Take the home lock exclusively, if this session does not hold it yet: required before anything
+    /// renames, creates or repairs the profile home, so it cannot happen under a live review ([f5]).
+    /// Waits as long as the setup lock did, then reports who is in the way.
+    pub fn lock_home(&mut self) -> Result<(), BeginError> {
+        if self.home_lock.is_some() {
+            return Ok(());
+        }
+        self.acquire_home_exclusive()?;
+        self.refuse_foreign_journal()
+    }
+
+    /// Fail closed if, now that this session holds a home lock, there is a journal it did not write.
+    ///
+    /// `begin` recovered (or found nothing) before this, so such a journal belongs to a setup in a
+    /// cross-review that predates the split, which started after `begin` and then exited mid-flight.
+    /// The home may be half-swapped and the operation was classified before that. Rather than
+    /// recover here and re-classify, refuse: the next run's `begin` recovers it first.
+    fn refuse_foreign_journal(&self) -> Result<(), BeginError> {
+        if self.marker_written {
+            return Ok(());
+        }
+        match read_journal(&self.marker_path) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) | Err(_) => Err(io::Error::other(
+                "a setup of this profile by another cross-review process was interrupted after this \
+                 setup started, and has to be recovered first. Run setup again: it recovers the \
+                 interrupted setup before doing anything else",
+            )
+            .into()),
+        }
+    }
+
+    fn acquire_home_exclusive(&mut self) -> Result<(), BeginError> {
+        match ExclusiveLock::acquire(&self.home_lock_path, self.wait) {
+            Ok(lock) => {
+                self.home_lock = Some(lock);
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Err(home_lock_contention(&self.home_lock_path))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Record this process as the setup's holder (best-effort; diagnostics only).
+    fn write_holder(&self, launch_root: Option<&Path>) {
+        let holder = SetupHolder {
+            pid: std::process::id(),
+            started_unix: now_unix(),
+            launch_root: launch_root
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        if let Ok(json) = serde_json::to_vec(&holder) {
+            let _ = std::fs::write(&self.holder_path, json);
+        }
+    }
+
     /// The per-run nonce (the ownership proof written into staging dirs).
-    #[allow(dead_code)] // consumed by the provisioning flow (next slice of #15 part 3b).
     fn nonce(&self) -> &str {
         &self.holder_nonce
     }
@@ -244,9 +425,16 @@ impl SetupSession {
 
     /// Write the journal (write-ahead): atomically replace the marker file and flush it plus its
     /// directory to stable storage, so the recorded intent is durable before the mutation it guards
-    /// (f-b3). Called before each filesystem step of the provisioning flow.
-    fn write_journal(&self, journal: &Journal) -> io::Result<()> {
-        write_journal_at(&self.marker_path, journal)
+    /// (f-b3). Called before each filesystem step of the provisioning flow, always under the home lock.
+    fn write_journal(&mut self, journal: &Journal) -> io::Result<()> {
+        if self.home_lock.is_none() {
+            return Err(io::Error::other(
+                "internal error: the setup journal is written only under the profile-home lock",
+            ));
+        }
+        write_journal_at(&self.marker_path, journal)?;
+        self.marker_written = true;
+        Ok(())
     }
 
     /// Mark that created state now exists, so an uncommitted drop leaves the journal for recovery.
@@ -254,10 +442,12 @@ impl SetupSession {
         self.armed = true;
     }
 
-    /// Commit the setup: the run succeeded, so the marker is removed. After this, dropping the session
-    /// does nothing.
+    /// Commit the setup: the run succeeded, so its marker (if it wrote one) is removed. After this,
+    /// dropping the session only releases the locks.
     pub fn commit(mut self) -> io::Result<()> {
-        remove_if_present(&self.marker_path)?;
+        if self.marker_written {
+            remove_if_present(&self.marker_path)?;
+        }
         self.committed = true;
         Ok(())
     }
@@ -265,14 +455,34 @@ impl SetupSession {
 
 impl Drop for SetupSession {
     fn drop(&mut self) {
-        if self.committed || self.armed {
-            // Committed (done) or armed (created state exists): leave the journal. For `armed`, the
-            // next `begin` recovers it — removing our staging / rolling back an uncommitted swap — so
-            // nothing is stranded even though this run failed. The lock releases as `_lock` drops.
+        // The holder record goes first, while the setup lock is still held (fields drop after this
+        // body), so it never describes a setup that has ended.
+        let _ = remove_if_present(&self.holder_path);
+        if self.committed || self.armed || !self.marker_written {
+            // Committed (done), armed (created state exists: the next `begin` recovers it — removing
+            // our staging / rolling back an uncommitted swap — so nothing is stranded even though
+            // this run failed), or a marker this session never wrote and so does not own.
             return;
         }
-        // Uncommitted and nothing created: clear the in-progress marker (best-effort).
+        // Uncommitted and nothing created: clear our in-progress marker (best-effort).
         let _ = remove_if_present(&self.marker_path);
+    }
+}
+
+/// Read the setup holder record; `None` when it is absent or unreadable (it is diagnostic only).
+fn read_holder(path: &Path) -> Option<SetupHolder> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Say who holds the home lock we could not take. A shared probe succeeds only when every holder is
+/// shared — reviews; it fails while an exclusive holder is present — a setup, which (having got past
+/// our setup lock) is one from a cross-review that predates the split. Racy by nature, and only used
+/// to word the refusal.
+fn home_lock_contention(path: &Path) -> BeginError {
+    match crate::session::SharedLock::acquire(path, Duration::ZERO) {
+        Ok(_) => BeginError::ReviewsRunning,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => BeginError::SetupInProgress(None),
+        Err(e) => BeginError::Io(e),
     }
 }
 
@@ -623,20 +833,12 @@ pub fn run_setup(cfg: &Config, args: &Value, request: &RequestCancel) -> Result<
 
     // Serialize with any other setup of this same profile, and **recover** any crashed prior run
     // before we classify on home existence.
-    let session = SetupSession::begin(&base, &home).map_err(|e| {
-        if e.kind() == io::ErrorKind::WouldBlock {
-            setup_failure(
-                "Another setup for this profile is already in progress. Finish or cancel it, then \
-                 try again.",
-            )
-        } else {
-            let mut message = format!("Could not start setup: {e}");
-            if let Some(note) = crate::profile::redirected_store_note(&base) {
-                message.push_str("\n\n");
-                message.push_str(&note);
-            }
-            setup_failure(message)
-        }
+    let mut session = SetupSession::begin_for(&base, &home, &cfg.launch_root).map_err(|e| {
+        begin_failure(
+            e,
+            &base,
+            "Setup first has to recover an earlier interrupted setup of this profile",
+        )
     })?;
 
     let bin = crate::reviewer::resolve_bin(spec)?;
@@ -645,6 +847,9 @@ pub fn run_setup(cfg: &Config, args: &Value, request: &RequestCancel) -> Result<
     let exists = home.is_dir();
     match (exists, login) {
         (true, false) => {
+            session
+                .share_home()
+                .map_err(|e| begin_failure(e, &base, "Authorizing this profile"))?;
             authorize_only(cfg, &base, &home, reviewer, &selector, adapter.as_ref(), &bin, session, request)
         }
         (false, false) => Err(setup_failure(format!(
@@ -654,6 +859,12 @@ pub fn run_setup(cfg: &Config, args: &Value, request: &RequestCancel) -> Result<
             home.display(),
         ))),
         (_, true) => {
+            // Provisioning renames the profile home into place, so take the home lock now — before
+            // the approval page and the vendor login — and refuse at once while reviews hold it,
+            // rather than after the human has signed in.
+            session
+                .lock_home()
+                .map_err(|e| begin_failure(e, &base, "Signing this profile in"))?;
             let op = if exists {
                 Operation::Relogin
             } else {
@@ -1037,6 +1248,10 @@ fn provision_after_approval(
     request: &RequestCancel,
     login_fn: &LoginFn,
 ) -> Result<String, Failure> {
+    // Normally already held (`run_setup` takes it before approval); idempotent.
+    session
+        .lock_home()
+        .map_err(|e| begin_failure(e, base, "Signing this profile in"))?;
     let nonce = session.nonce().to_string();
 
     // Serialize vendor logins so two never collide on the fixed callback port. Per-user (see the
@@ -1325,6 +1540,53 @@ fn row(label: &str, value: &str) -> ApprovalRow {
 fn setup_failure(message: impl Into<String>) -> Failure {
     let message = message.into();
     Failure::new("PROFILE_SETUP_FAILED", message.clone(), message)
+}
+
+/// Map a refused setup start to what the caller is told (#228). `step` names what needed the profile
+/// home exclusively, for the reviews-running case.
+fn begin_failure(e: BeginError, base: &Path, step: &str) -> Failure {
+    match e {
+        BeginError::SetupInProgress(Some(holder)) => {
+            let age = now_unix().saturating_sub(holder.started_unix);
+            let root = if holder.launch_root.is_empty() {
+                String::new()
+            } else {
+                format!(", launched from {}", holder.launch_root)
+            };
+            setup_failure(format!(
+                "Another setup for this profile is already in progress (cross-review process {}{root}, \
+                 started {} ago). Finish or cancel it, then try again; its approval or sign-in page \
+                 may be open in a browser.",
+                holder.pid,
+                human_duration(age),
+            ))
+        }
+        BeginError::SetupInProgress(None) => setup_failure(
+            "Another setup for this profile is already in progress in another cross-review process. \
+             Finish or cancel it, then try again.",
+        ),
+        BeginError::ReviewsRunning => setup_failure(format!(
+            "A review is running under this profile in another cross-review process. {step} replaces \
+             or repairs the profile home, so it waits until no review is using it. Try again once the \
+             running reviews finish."
+        )),
+        BeginError::Io(e) => {
+            let mut message = format!("Could not start setup: {e}");
+            if let Some(note) = crate::profile::redirected_store_note(base) {
+                message.push_str("\n\n");
+                message.push_str(&note);
+            }
+            setup_failure(message)
+        }
+    }
+}
+
+fn human_duration(secs: u64) -> String {
+    match secs {
+        0..=89 => format!("{secs} seconds"),
+        90..=5399 => format!("{} minutes", (secs + 30) / 60),
+        _ => format!("{} hours", (secs + 1800) / 3600),
+    }
 }
 
 /// A string-typed optional argument, distinguishing **absent** (`Ok(None)`) from **present but
@@ -1819,22 +2081,33 @@ mod tests {
     }
 
     #[test]
-    fn a_second_setup_of_the_same_home_is_refused_while_the_first_holds_the_lock() {
+    fn a_second_setup_of_the_same_home_is_refused_and_names_the_holder() {
         let base = temp_dir();
         let home = base.join("profiles").join("codex").join("work");
         let short = Duration::from_millis(150);
-        let first = SetupSession::begin_with_wait(&base, &home, short).expect("first setup");
-        // A concurrent setup of the *same* home cannot take the lock. (`SetupSession` is not `Debug`,
-        // so match rather than `expect_err`; the short wait keeps the test fast.)
-        match SetupSession::begin_with_wait(&base, &home, short) {
-            Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+        let root = Path::new(r"C:\repos\first-clone");
+        let first =
+            SetupSession::begin_with_wait(&base, &home, Some(root), short).expect("first setup");
+        // A concurrent setup of the *same* home cannot take the lock, and is told who holds it
+        // (#228). (`SetupSession` is not `Debug`, so match rather than `expect_err`.)
+        match SetupSession::begin_with_wait(&base, &home, None, short) {
+            Err(BeginError::SetupInProgress(Some(holder))) => {
+                assert_eq!(holder.pid, std::process::id());
+                assert_eq!(holder.launch_root, root.to_string_lossy());
+                let msg = begin_failure(BeginError::SetupInProgress(Some(holder)), &base, "x");
+                assert_eq!(msg.code, "PROFILE_SETUP_FAILED");
+                assert!(msg.summary.contains(&std::process::id().to_string()));
+                assert!(msg.summary.contains(r"C:\repos\first-clone"));
+            }
+            Err(e) => panic!("expected SetupInProgress with a holder, got {e:?}"),
             Ok(_) => panic!("a second setup of the same home must be refused"),
         }
         // A different home is independent.
         let other = base.join("profiles").join("codex").join("personal");
         let _second = SetupSession::begin(&base, &other).expect("different home ok");
         drop(first);
-        // Once the first releases, the same home can be set up again.
+        // Once the first releases, the same home can be set up again, and the holder record is gone.
+        assert!(read_holder(&holder_path(&base, &home)).is_none());
         let _reacquired = SetupSession::begin(&base, &home).expect("reacquire after release");
     }
 
@@ -1843,26 +2116,50 @@ mod tests {
             .join(format!("setup-{}.marker", home_key(home)))
     }
 
+    fn holder_path(base: &Path, home: &Path) -> PathBuf {
+        base.join("auth")
+            .join(format!("setup-{}.holder.json", home_key(home)))
+    }
+
+    fn home_lock_path(base: &Path, home: &Path) -> PathBuf {
+        base.join("auth")
+            .join(format!("setup-{}.lock", home_key(home)))
+    }
+
     #[test]
-    fn a_live_setup_has_a_marker_and_commit_or_drop_clears_it() {
+    fn a_home_locked_setup_writes_a_marker_and_commit_or_drop_clears_it() {
         let base = temp_dir();
         let home = base.join("profiles").join("codex").join("work");
         let marker = marker_path(&base, &home);
         {
-            let session = SetupSession::begin(&base, &home).expect("begin");
-            assert!(
-                marker.exists(),
-                "a live setup records an in-progress marker"
-            );
+            let mut session = SetupSession::begin(&base, &home).expect("begin");
+            assert!(!marker.exists(), "begin alone records no marker");
+            session.lock_home().expect("home lock");
+            let journal = session.blank_journal(&home, Operation::FirstProvision);
+            session.write_journal(&journal).expect("journal");
+            assert!(marker.exists(), "a home-locked step records its marker");
             session.commit().expect("commit");
         }
         assert!(!marker.exists(), "commit clears the marker");
-        // A dropped (uncommitted) session also clears its marker.
+        // A dropped (uncommitted, unarmed) session also clears its marker.
         {
-            let _session = SetupSession::begin(&base, &home).expect("begin");
+            let mut session = SetupSession::begin(&base, &home).expect("begin");
+            session.lock_home().expect("home lock");
+            let journal = session.blank_journal(&home, Operation::FirstProvision);
+            session.write_journal(&journal).expect("journal");
             assert!(marker.exists());
         }
         assert!(!marker.exists(), "drop clears the marker");
+    }
+
+    #[test]
+    fn the_journal_is_never_written_without_the_home_lock() {
+        let base = temp_dir();
+        let home = base.join("profiles").join("codex").join("work");
+        let mut session = SetupSession::begin(&base, &home).expect("begin");
+        let journal = session.blank_journal(&home, Operation::FirstProvision);
+        assert!(session.write_journal(&journal).is_err());
+        assert!(!marker_path(&base, &home).exists());
     }
 
     #[test]
@@ -1878,31 +2175,233 @@ mod tests {
             br#"{"holder_pid":999999,"holder_nonce":"x","expiry_unix":0}"#,
         )
         .unwrap();
-        // A fresh setup takes the lock and replaces the stale marker with its own.
+        // A fresh setup takes the locks and recovers (clears) the stale marker.
         let session = SetupSession::begin(&base, &home).expect("begin over stale marker");
-        assert!(marker.exists(), "the fresh run wrote its own marker");
+        assert!(!marker.exists(), "recovery cleared the stale marker");
+        // ...and releases the home lock again, so reviews are not held off by an authorize-only run.
+        crate::session::SharedLock::acquire(&home_lock_path(&base, &home), Duration::ZERO)
+            .expect("the home lock is released after recovery");
         session.commit().unwrap();
-        assert!(!marker.exists());
     }
 
     #[test]
-    fn a_live_setup_blocks_the_review_shared_lock() {
-        // [f5]: setup holds the exclusive side of the per-home lock; a review's shared acquire on the
-        // same path is blocked until setup releases it, so a swap cannot race a live review.
+    fn a_home_locked_setup_blocks_the_review_shared_lock() {
+        // [f5]: once setup takes the home lock, a review's shared acquire on the same path is blocked
+        // until setup releases it, so a swap cannot race a live review.
         let base = temp_dir();
         let home = base.join("profiles").join("codex").join("work");
-        let session = SetupSession::begin(&base, &home).expect("begin");
-        let lock_path = base
-            .join("auth")
-            .join(format!("setup-{}.lock", home_key(&home)));
+        let lock_path = home_lock_path(&base, &home);
+        let mut session = SetupSession::begin(&base, &home).expect("begin");
+        // Begin alone (authorize-only) does not hold the home lock (#228).
+        drop(
+            crate::session::SharedLock::acquire(&lock_path, Duration::ZERO)
+                .expect("an authorize-only setup must not block reviews"),
+        );
+        session.lock_home().expect("home lock");
         assert!(
             crate::session::SharedLock::acquire(&lock_path, Duration::from_millis(100)).is_err(),
-            "a review shared-lock must be blocked while a setup holds the exclusive side"
+            "a review shared-lock must be blocked while a setup holds the home exclusively"
         );
         drop(session);
         // Once setup releases, the review acquires the shared lock immediately.
         crate::session::SharedLock::acquire(&lock_path, Duration::from_millis(500))
             .expect("shared lock after setup releases");
+    }
+
+    #[test]
+    fn running_reviews_do_not_block_authorize_only_but_do_block_a_home_swap() {
+        // #228: a review elsewhere holds the shared side of the home lock for its whole attempt.
+        let base = temp_dir();
+        let home = base.join("profiles").join("codex").join("work");
+        let short = Duration::from_millis(150);
+        SetupSession::begin(&base, &home).unwrap().commit().unwrap(); // create the auth dir
+        let review = crate::session::SharedLock::acquire(&home_lock_path(&base, &home), short)
+            .expect("review lock");
+
+        // Authorize-only proceeds.
+        let mut session =
+            SetupSession::begin_with_wait(&base, &home, None, short).expect("authorize-only begin");
+        // A step that swaps the home waits for the review, and says reviews are the reason.
+        match session.lock_home() {
+            Err(BeginError::ReviewsRunning) => {}
+            other => panic!("expected ReviewsRunning, got {other:?}"),
+        }
+        let msg = begin_failure(BeginError::ReviewsRunning, &base, "Signing this profile in");
+        assert!(msg
+            .summary
+            .contains("A review is running under this profile"));
+        assert!(!msg.summary.contains("Another setup"));
+
+        drop(review);
+        session.lock_home().expect("home lock once the review ends");
+    }
+
+    #[test]
+    fn recovery_waits_for_running_reviews_and_keeps_the_journal() {
+        let base = temp_dir();
+        let home = base.join("profiles").join("codex").join("work");
+        let marker = marker_path(&base, &home);
+        let short = Duration::from_millis(150);
+        SetupSession::begin(&base, &home).unwrap().commit().unwrap();
+        std::fs::write(
+            &marker,
+            br#"{"holder_pid":999999,"holder_nonce":"x","expiry_unix":0,"operation":"FirstProvision"}"#,
+        )
+        .unwrap();
+        let _review = crate::session::SharedLock::acquire(&home_lock_path(&base, &home), short)
+            .expect("review lock");
+        match SetupSession::begin_with_wait(&base, &home, None, short) {
+            Err(BeginError::ReviewsRunning) => {}
+            Err(e) => panic!("expected ReviewsRunning, got {e:?}"),
+            Ok(_) => panic!("recovery must not run under a live review"),
+        }
+        assert!(marker.exists(), "the journal is left for a later recovery");
+    }
+
+    #[test]
+    fn a_setup_from_an_older_cross_review_is_still_excluded() {
+        // A cross-review that predates the split takes only the home lock, exclusively, for its whole
+        // setup, and writes its journal there. A new setup must neither touch that journal nor swap
+        // the home under it.
+        let base = temp_dir();
+        let home = base.join("profiles").join("codex").join("work");
+        let marker = marker_path(&base, &home);
+        let short = Duration::from_millis(150);
+        SetupSession::begin(&base, &home).unwrap().commit().unwrap();
+        let legacy = ExclusiveLock::acquire(&home_lock_path(&base, &home), short).unwrap();
+
+        // No journal yet: authorize-only proceeds, a home swap is refused as a setup in progress.
+        let mut session = SetupSession::begin_with_wait(&base, &home, None, short).expect("begin");
+        match session.lock_home() {
+            Err(BeginError::SetupInProgress(None)) => {}
+            other => panic!("expected SetupInProgress(None), got {other:?}"),
+        }
+        // Its journal written meanwhile is not cleared by our commit, which wrote none.
+        std::fs::write(
+            &marker,
+            br#"{"holder_pid":1,"holder_nonce":"legacy","expiry_unix":0,"operation":"Relogin"}"#,
+        )
+        .unwrap();
+        session.commit().unwrap();
+        assert!(
+            marker.exists(),
+            "a journal this session did not write is left alone"
+        );
+
+        // With its journal present, a new begin refuses rather than recovering over a live run.
+        match SetupSession::begin_with_wait(&base, &home, None, short) {
+            Err(BeginError::SetupInProgress(None)) => {}
+            Err(e) => panic!("expected SetupInProgress(None), got {e:?}"),
+            Ok(_) => panic!("must not recover over a live older setup"),
+        }
+        assert!(marker.exists());
+        drop(legacy);
+    }
+
+    #[test]
+    fn authorize_only_shares_the_home_with_reviews_but_excludes_an_older_setup() {
+        let base = temp_dir();
+        let home = base.join("profiles").join("codex").join("work");
+        let lock = home_lock_path(&base, &home);
+        let short = Duration::from_millis(150);
+        SetupSession::begin(&base, &home).unwrap().commit().unwrap();
+
+        // Coexists with a running review, and holds an older setup's exclusive swap off.
+        let review = crate::session::SharedLock::acquire(&lock, short).unwrap();
+        let mut session = SetupSession::begin_with_wait(&base, &home, None, short).unwrap();
+        session.share_home().expect("shared with a running review");
+        assert!(
+            ExclusiveLock::acquire(&lock, short).is_err(),
+            "an older setup cannot swap the home while authorize-only runs"
+        );
+        drop(session);
+        drop(review);
+
+        // And while an older setup holds the home, authorize-only waits for it.
+        let legacy = ExclusiveLock::acquire(&lock, short).unwrap();
+        let mut session = SetupSession::begin_with_wait(&base, &home, None, short).unwrap();
+        match session.share_home() {
+            Err(BeginError::SetupInProgress(None)) => {}
+            other => panic!("expected SetupInProgress(None), got {other:?}"),
+        }
+        drop(legacy);
+    }
+
+    #[test]
+    fn recovery_acts_on_the_journal_as_it_is_once_the_home_lock_is_held() {
+        // An older setup holds the home and advances its journal while a new begin waits for the
+        // lock. Recovery must act on the advanced record, not the stale one read before waiting.
+        let base = temp_dir();
+        let home = base.join("profiles").join("codex").join("work");
+        let marker = marker_path(&base, &home);
+        SetupSession::begin(&base, &home).unwrap().commit().unwrap();
+        std::fs::write(
+            &marker,
+            br#"{"holder_pid":1,"holder_nonce":"legacy","expiry_unix":0}"#,
+        )
+        .unwrap();
+        let legacy = ExclusiveLock::acquire(&home_lock_path(&base, &home), Duration::ZERO).unwrap();
+        let advanced = format!(
+            r#"{{"holder_pid":1,"holder_nonce":"legacy","expiry_unix":0,"operation":"Relogin","home":{}}}"#,
+            serde_json::to_string(&home.to_string_lossy()).unwrap()
+        );
+        let writer_marker = marker.clone();
+        let older = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            // A re-login whose home is now missing with nothing to restore: recovery must retain it.
+            std::fs::write(&writer_marker, advanced).unwrap();
+            drop(legacy);
+        });
+        let outcome = SetupSession::begin_with_wait(&base, &home, None, Duration::from_secs(5));
+        older.join().unwrap();
+        match outcome {
+            Err(BeginError::Io(_)) => {}
+            Err(e) => panic!("expected the retained-journal refusal, got {e:?}"),
+            Ok(_) => panic!("a stale AuthorizeOnly read must not clear the advanced journal"),
+        }
+        assert!(
+            marker.exists(),
+            "the advanced journal is kept for manual review"
+        );
+    }
+
+    #[test]
+    fn a_journal_that_appears_after_begin_is_refused_not_ignored_or_overwritten() {
+        // An older setup starts after our begin found no journal, writes one, and dies. Whichever
+        // home lock the operation then takes, it must refuse rather than run over unrecovered state.
+        let base = temp_dir();
+        let home = base.join("profiles").join("codex").join("work");
+        let marker = marker_path(&base, &home);
+        let foreign =
+            br#"{"holder_pid":1,"holder_nonce":"legacy","expiry_unix":0,"operation":"Relogin"}"#;
+
+        let mut provisioning = SetupSession::begin(&base, &home).expect("begin");
+        std::fs::write(&marker, foreign).unwrap();
+        assert!(provisioning.lock_home().is_err(), "provisioning refuses");
+        drop(provisioning);
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            foreign,
+            "journal untouched"
+        );
+
+        std::fs::remove_file(&marker).unwrap();
+        let mut authorizing = SetupSession::begin(&base, &home).expect("begin");
+        std::fs::write(&marker, foreign).unwrap();
+        assert!(authorizing.share_home().is_err(), "authorize-only refuses");
+        drop(authorizing);
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            foreign,
+            "journal untouched"
+        );
+    }
+
+    #[test]
+    fn human_duration_reads_naturally() {
+        assert_eq!(human_duration(5), "5 seconds");
+        assert_eq!(human_duration(600), "10 minutes");
+        assert_eq!(human_duration(7200), "2 hours");
     }
 
     #[test]
