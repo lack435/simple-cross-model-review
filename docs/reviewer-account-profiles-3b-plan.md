@@ -390,6 +390,20 @@ share-mode-zero and cannot express a shared reader, so refactor it to **`LockFil
 `FILE_SHARE_READ|WRITE`. Contract: readers coexist; reader blocks writer and vice-versa. Keyed on the
 effective home like [f23].
 
+> **Amended by #228.** As built, every setup took that exclusive lock, including authorize-only. So
+> any review in flight on the profile, in any server, refused setup after 10 s with a misleading
+> "another setup is already in progress", and an authorize-only setup waiting on its approval page
+> refused every new review on the profile. Setup now holds a separate setup-only lock
+> (`setup-{key}.serial.lock`) for its whole run, which serializes setups. It takes the per-home lock
+> above (`setup-{key}.lock`, the file name is unchanged) exclusively only for steps that rename or
+> repair the home: provisioning, and recovery of a crashed journal, which re-reads the journal once it
+> holds the lock. Authorize-only holds the per-home lock's *shared* side, as a review does, so an
+> older server cannot swap the home between its identity probe and its allowlist write. Only the
+> exclusive steps write the journal, and only the session that wrote it clears it. A refused setup names the holder (pid,
+> launch root, age) or says reviews are running. A server that predates the split still takes
+> `setup-{key}.lock` for both its reviews and its setups, so mixed versions still exclude each other
+> wherever the home is at stake.
+
 **Fault-injection tests** exercise a crash between **every** filesystem mutation and its journal write,
 for both operations, asserting recovery reaches a consistent state that never loses a valid home and
 never deletes one it did not create.
