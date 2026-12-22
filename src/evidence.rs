@@ -682,8 +682,8 @@ pub use core::{
     branch_base, committed_change_digest, open_contained_file, resolve_head, untracked_binaries,
 };
 pub use git::{
-    ignores_untracked, list_worktrees, show_toplevel, status_entry_count, tracks_under,
-    untracked_directories, upstream_fork_point,
+    commits_submodules, ignores_untracked, list_worktrees, show_toplevel, status_entry_count,
+    tracks_under, untracked_directories, upstream_fork_point,
 };
 
 /// Whether an MCP server name is one of this server's evidence servers: the working root's
@@ -1398,6 +1398,7 @@ pub fn tool_definitions() -> Vec<Value> {
              'worktree', the live working tree including untracked files). Each is a full Git \
              object id or one of the sentinels 'worktree', 'index', 'head', 'branch-base'. To \
              review the whole change, diff 'branch-base'..'worktree'; narrow with 'path' for focus. \
+             A submodule is shown only by the commit it points to, never its uncommitted edits. \
              Perforce: exploratory only, since the change under review is repository_change; \
              'path' and a 'base' changelist number are required, and 'head' is a changelist number \
              or 'worktree' (the default, this workspace's files). A submitted changelist is that \

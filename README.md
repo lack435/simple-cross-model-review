@@ -230,7 +230,13 @@ always has it; the Claude reviewer needs a pinned `--claude-profile` — and a g
 refused before it runs. `git` is resolved from PATH and run with a hostile repository's config
 disabled (`diff.external`, textconv, `core.fsmonitor`, and every configured `filter.<driver>` clean
 or process program, so a path such a driver would transform is diffed raw: noisier, never thinner;
-Git LFS paths are instead staged as their pointers by the server's own filter). Because system config is disabled, the
+Git LFS paths are instead staged as their pointers by the server's own filter; signature checking,
+which runs `gpg.program`, is off, and `git diff` may not refresh the index). A **submodule** is shown
+only by the commit it points to, even where `.gitmodules` asks Git to ignore it. Uncommitted edits
+inside one are not checked, because that would run filters named in the submodule's own config; the
+diff says so when the repository has submodules. Not refreshing the index means files whose timestamps
+changed but whose content did not are compared again on every diff (about 2 s for 10,000 files); if
+diffs are slow after a copy or a restore, run `git status` once in the checkout. Because system config is disabled, the
 server sets one value back itself: Git for Windows' read-side `core.fscache=true` (issue #226), which keeps large working trees
 inside the per-command time limit. Status, ls-files and full-diff output were byte-identical with and without it on the
 measured trees; real symlinks were not tested ([`docs/git-fscache-plan.md`](docs/git-fscache-plan.md)). `repository_diff` accepts only full object

@@ -501,7 +501,15 @@ fn state_of(dir: &Path, limits: &crate::evidence::Limits, deadline: Instant) -> 
         Err(e) => return failed("resolving its fork point", e),
     };
     match (modified, ahead) {
-        (0, Some(false)) => None,
+        // Clean, unless it has submodules: the count above does not look for edits inside one.
+        (0, Some(false)) => match crate::evidence::commits_submodules(dir, limits) {
+            Ok(false) => None,
+            Ok(true) => Some(State::Unknown(
+                "it has submodules, and uncommitted edits inside a submodule are never checked"
+                    .to_string(),
+            )),
+            Err(e) => failed("looking for its submodules", e),
+        },
         (0, None) => Some(State::Unknown(
             "no default branch (`refs/remotes/origin/HEAD`, `main` or `master`) resolved to \
              compare its branch against"
@@ -585,6 +593,35 @@ mod tests {
         let d = scan(&l.primary, &[], &[]);
         assert_eq!(d, Detection::default());
         assert!(d.warnings().is_empty());
+    }
+
+    /// The status count leaves out edits inside a submodule, so a nested repository that has one is
+    /// reported as unknown rather than dropped as clean (review f1 on #234). This one is too deep for the
+    /// scan to find by itself.
+    #[test]
+    fn a_nested_repository_with_submodules_is_unknown_rather_than_clean() {
+        let l = layout("nested-submodule");
+        let origin = l.primary.parent().unwrap().join("module-origin");
+        crate::companion::tests::init_repo(&origin);
+        let origin = origin.to_string_lossy().replace('\\', "/");
+        let allow = "protocol.file.allow=always";
+        git(
+            &l.engine,
+            &["-c", allow, "submodule", "add", "-q", &origin, "deps/mod"],
+        );
+        git(&l.engine, &["commit", "-q", "-m", "add mod"]);
+        git(
+            &l.engine,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        std::fs::write(l.engine.join("deps/mod/f.txt"), "edited").unwrap();
+        let d = scan(&l.primary, &[], &[]);
+        assert!(
+            matches!(&d.unserved[..], [u] if u.rel == "engine/"
+                && matches!(&u.state, State::Unknown(why) if why.contains("submodules"))),
+            "{:?}",
+            d.unserved
+        );
     }
 
     #[test]
