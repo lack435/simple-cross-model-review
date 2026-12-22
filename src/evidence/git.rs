@@ -307,6 +307,10 @@ fn untracked_by_ls_files(
 /// - A filter driver cannot be disabled. Unlike `ls-files`, `status` compares changed files' content
 ///   and so runs `clean` filters; they are disabled exactly as for a diff ([`staging_overrides`]).
 ///
+/// `status` also reads objects, which `ls-files` does not, and in a partial clone a missing one would be
+/// fetched through the remote's configured programs. `--no-lazy-fetch` makes that an error instead, as
+/// it is in a Git too old (before 2.45) to know the option; either way the caller uses `ls-files`.
+///
 /// The untracked cache is turned off so that nothing remembered from an earlier scan can hide a new
 /// file. Submodules are ignored because only their own state, never an entry here, depends on them.
 fn untracked_by_status(
@@ -331,6 +335,7 @@ fn untracked_by_status(
         [
             "-c",
             "core.untrackedCache=false",
+            "--no-lazy-fetch",
             "status",
             "--porcelain",
             "-z",
@@ -766,9 +771,8 @@ fn filter_drivers_in(listing: &str) -> Vec<String> {
         let Some((driver, _variable)) = rest.rsplit_once('.') else {
             continue;
         };
-        if !driver.is_empty() {
-            drivers.insert(driver);
-        }
+        // An empty name counts: `filter=` in an attributes file selects `[filter ""]`, and Git runs it.
+        drivers.insert(driver);
     }
     drivers.into_iter().map(str::to_string).collect()
 }
@@ -1122,8 +1126,9 @@ fn run_classified(
         return Err(GitFailure::OutOfTime(EvidenceError::new(
             "deadline_exceeded",
             format!(
-                "`{}` was stopped after {:.1}s; it had {:.1}s, what the evidence request had left \
-                 for Git after {:.1}s on earlier steps and queueing",
+                "`{}` was stopped after {:.1}s; its limit was {:.1}s, the smaller of the \
+                 per-command timeout and what the evidence request had left for Git after {:.1}s on \
+                 earlier steps and queueing",
                 describe(args),
                 started.elapsed().as_secs_f32(),
                 budget.as_secs_f32(),
@@ -1146,8 +1151,8 @@ fn run_classified(
     Ok(output.stdout)
 }
 
-/// A Git command for an error message: the subcommand and its long flags. `-c` overrides, flag
-/// values, object ids and paths are left out.
+/// A Git command for an error message: the subcommand and its long flags. `-c` overrides, options
+/// before the subcommand, flag values, object ids and paths are left out.
 fn describe(args: &[&str]) -> String {
     let mut words = vec!["git"];
     let mut rest = args.iter().copied();
@@ -1157,6 +1162,7 @@ fn describe(args: &[&str]) -> String {
                 rest.next();
             }
             "--" => break,
+            _ if words.len() == 1 && arg.starts_with('-') => {}
             _ if words.len() == 1 => words.push(arg),
             _ if arg.starts_with("--") => words.push(arg.split('=').next().unwrap_or(arg)),
             _ => {}
@@ -2168,10 +2174,11 @@ mod tests {
     }
 
     /// `git status` reads changed files through their filters, which `ls-files` never did. Neither a
-    /// driver that can be disabled nor one that cannot (its name holds a `=`) may run.
+    /// driver that can be disabled, an empty name included, nor one that cannot (its name holds a `=`)
+    /// may run.
     #[test]
     fn the_untracked_scan_runs_no_configured_filter_program() {
-        for driver in ["secret", "evil=driver"] {
+        for driver in ["secret", "", "evil=driver"] {
             let Some(dir) = repo("evidence-untracked-filter") else {
                 return;
             };
@@ -2196,11 +2203,58 @@ mod tests {
         }
     }
 
+    /// `git status` reads objects, which `ls-files` never did, and a partial clone fetches a missing one
+    /// through its remote's configured `uploadpack`. The scan must start no such program, and must
+    /// still list the untracked files.
+    #[test]
+    fn the_untracked_scan_starts_no_fetch_in_a_partial_clone() {
+        let Some(dir) = repo("evidence-untracked-lazy-fetch") else {
+            return;
+        };
+        let root = dir.as_path();
+        std::fs::create_dir(root.join("remote")).unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        assert!(git(root, &["add", "."]));
+        assert!(git(root, &["commit", "-qm", "base"]));
+        let marker = root.join("fetch.marker");
+        let program = format!(
+            "touch '{}'; false",
+            marker.to_string_lossy().replace('\\', "/")
+        );
+        for (key, value) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.url", "./remote"),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.uploadpack", program.as_str()),
+        ] {
+            assert!(git(root, &["config", key, value]), "{key}");
+        }
+        // Lose HEAD's tree, as a treeless clone would not have it yet.
+        let limits = Limits::default();
+        let cancel = AtomicBool::new(false);
+        let args = ["rev-parse", "HEAD^{tree}"];
+        let tree = run_classified(root, &args, &limits, &cancel, Instant::now()).unwrap();
+        let (fan, rest) = tree.trim().split_at(2);
+        let object = root.join(".git/objects").join(fan).join(rest);
+        std::fs::rename(&object, root.join(".git/lost-tree")).unwrap();
+        std::fs::write(root.join("new.txt"), "x").unwrap();
+
+        let (paths, complete) = untracked_paths(root, &limits, &cancel, Instant::now()).unwrap();
+        assert_eq!(paths, ["new.txt"]);
+        assert!(complete);
+        assert!(!marker.exists());
+        // The fixture is live: plain Git does run that program.
+        let _ = git(root, &["status"]);
+        assert!(marker.exists());
+    }
+
     #[test]
     fn an_error_names_a_git_command_without_its_overrides_values_or_paths() {
         let args = [
             "-c",
             "core.autocrlf=true",
+            "--no-lazy-fetch",
             "diff",
             "--numstat",
             "-z",
@@ -2235,7 +2289,7 @@ mod tests {
             stopped.starts_with("`git linger` was stopped after "),
             "{stopped}"
         );
-        assert!(stopped.contains("it had 0.3s"), "{stopped}");
+        assert!(stopped.contains("its limit was 0.3s"), "{stopped}");
         let long_ago = Instant::now() - Duration::from_secs(60);
         let refused = message(&Limits::default(), long_ago);
         assert!(
