@@ -502,8 +502,25 @@ fn state_of(dir: &Path, limits: &crate::evidence::Limits, deadline: Instant) -> 
     };
     match (modified, ahead) {
         // Clean, unless there is something the count above does not look at.
-        (0, Some(false)) => match crate::evidence::commits_submodules(dir, limits) {
-            Ok(false) => match crate::evidence::has_marked_files(dir, limits) {
+        (0, Some(false)) => {
+            if let Some(late) = out_of_time() {
+                return Some(late);
+            }
+            match crate::evidence::commits_submodules(dir, limits) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Some(State::Unknown(
+                        "it has submodules, and uncommitted edits inside a submodule are never \
+                         checked"
+                            .to_string(),
+                    ))
+                }
+                Err(e) => return failed("looking for its submodules", e),
+            }
+            if let Some(late) = out_of_time() {
+                return Some(late);
+            }
+            match crate::evidence::has_marked_files(dir, limits) {
                 Ok(false) => None,
                 Ok(true) => Some(State::Unknown(
                     "it marks files assume-unchanged or skip-worktree, and Git does not report edits \
@@ -511,13 +528,8 @@ fn state_of(dir: &Path, limits: &crate::evidence::Limits, deadline: Instant) -> 
                         .to_string(),
                 )),
                 Err(e) => failed("looking for marked files", e),
-            },
-            Ok(true) => Some(State::Unknown(
-                "it has submodules, and uncommitted edits inside a submodule are never checked"
-                    .to_string(),
-            )),
-            Err(e) => failed("looking for its submodules", e),
-        },
+            }
+        }
         (0, None) => Some(State::Unknown(
             "no default branch (`refs/remotes/origin/HEAD`, `main` or `master`) resolved to \
              compare its branch against"

@@ -235,9 +235,10 @@ which runs `gpg.program`, is off, and `git diff` may not refresh the index). A *
 only by the commit it points to, even where `.gitmodules` asks Git to ignore it. Uncommitted edits
 inside one are not checked, because that would run filters named in the submodule's own config; the
 diff says so when the repository has submodules. Git also leaves out edits to tracked files the checkout
-marks `assume-unchanged` or `skip-worktree`; the diff names those files (issue #235). In a
-sparse checkout, files that were not checked out are not named, and a `skip-worktree`
-file that is on disk is compared like any other; that needs Git 2.36 or newer. Not refreshing the index means files whose timestamps
+marks `assume-unchanged` or `skip-worktree`; the diff names those files (issue #235). In a sparse
+checkout, files that were not checked out are not named, and a `skip-worktree` file that is on disk is
+compared like any other, unless the repository sets `sparse.expectFilesOutsideOfPatterns`, which has
+them all named; that needs Git 2.36 or newer. Not refreshing the index means files whose timestamps
 changed but whose content did not are compared again on every diff (about 2 s for 10,000 files); if
 diffs are slow after a copy or a restore, run `git status` once in the checkout. Because system config is disabled, the
 server sets one value back itself: Git for Windows' read-side `core.fscache=true` (issue #226), which keeps large working trees

@@ -600,7 +600,8 @@ pub struct MarkedFiles {
 ///
 /// In a sparse checkout `skip-worktree` marks what was not checked out, so those are left out: Git
 /// (2.36 or newer) drops that mark from any file that is on disk, whatever set it, and then compares the
-/// file. `ISOLATED_PREFIX` stops the repository from turning that off.
+/// file. A repository can turn that off, and then every mark counts. It is not turned back on, because
+/// that would make Git look at paths it was told to leave alone.
 pub fn marked_files(
     root: &Path,
     path: &str,
@@ -608,15 +609,6 @@ pub fn marked_files(
     cancel: &AtomicBool,
     received_at: Instant,
 ) -> Result<MarkedFiles, EvidenceError> {
-    let sparse = [
-        "config",
-        "--type=bool",
-        "--default=false",
-        "--get",
-        "core.sparseCheckout",
-    ]
-    .map(String::from);
-    let sparse = run(root, &sparse, limits, cancel, received_at)?.trim() == "true";
     let budget = super::core::child_budget(received_at)
         .min(Duration::from_millis(limits.operation_timeout_ms));
     let mut args = vec!["ls-files", "-v", "-z"];
@@ -624,23 +616,21 @@ pub fn marked_files(
         args.extend(["--", path]);
     }
     let mut found = MarkedFiles::default();
+    let mut skipped = MarkedFiles::default();
     let mut entry: Vec<u8> = Vec::new();
     // `<tag> <path>\0`: `S` is skip-worktree, and any tag in lowercase is also assume-unchanged.
     let mut finish = |entry: &[u8]| {
         let (Some(tag), Some(path)) = (entry.first(), entry.get(2..)) else {
             return;
         };
-        let hidden = match tag {
-            b'S' | b's' => !sparse,
-            tag => tag.is_ascii_lowercase(),
+        let into = match tag {
+            b'S' | b's' => &mut skipped,
+            tag if tag.is_ascii_lowercase() => &mut found,
+            _ => return,
         };
-        if hidden {
-            found.count += 1;
-            if found.sample.len() < MARKED_SAMPLE {
-                found
-                    .sample
-                    .push(String::from_utf8_lossy(path).into_owned());
-            }
+        into.count += 1;
+        if into.sample.len() < MARKED_SAMPLE {
+            into.sample.push(String::from_utf8_lossy(path).into_owned());
         }
     };
     let deadline = Instant::now() + budget;
@@ -658,6 +648,19 @@ pub fn marked_files(
         }
         Ok(())
     })?;
+    let is_set = |key: &str| {
+        let args = ["config", "--type=bool", "--default=false", "--get", key].map(String::from);
+        run(root, &args, limits, cancel, received_at).map(|value| value.trim() == "true")
+    };
+    // Asked only when there is such a mark, to spare every other call the extra commands.
+    if skipped.count > 0
+        && !(is_set("core.sparseCheckout")? && !is_set("sparse.expectFilesOutsideOfPatterns")?)
+    {
+        found.count += skipped.count;
+        found.sample.append(&mut skipped.sample);
+        found.sample.sort();
+        found.sample.truncate(MARKED_SAMPLE);
+    }
     Ok(found)
 }
 
@@ -1337,8 +1340,6 @@ const ISOLATED_PREFIX: &[&str] = &[
     "diff.autoRefreshIndex=false",
     "-c",
     "diff.submodule=short",
-    "-c",
-    "sparse.expectFilesOutsideOfPatterns=false",
 ];
 
 /// Passed to every command that compares submodules: only the commit one points to counts.
@@ -2740,9 +2741,9 @@ mod tests {
         assert_eq!(status_entry_count(root, &limits).unwrap(), 0);
     }
 
-    /// In a sparse checkout, a file left out is not reported and one that is on disk is compared, even
-    /// when the repository's config asks Git to go on ignoring it. An assume-unchanged file is hidden
-    /// there as anywhere.
+    /// In a sparse checkout, a file left out is not reported and one that is on disk is compared, unless
+    /// the repository's config asks Git to go on ignoring it: then every mark is reported. An
+    /// assume-unchanged file is hidden there as anywhere.
     #[test]
     fn a_sparse_checkout_reports_no_absent_file_and_hides_no_present_one() {
         let Some(dir) = repo("evidence-marked-sparse") else {
@@ -2772,26 +2773,27 @@ mod tests {
         for file in ["in/skip", "out/assume", "out/back"] {
             std::fs::write(root.join(file), "edit\n").unwrap();
         }
-        let expect = "sparse.expectFilesOutsideOfPatterns";
-        assert!(git(root, &["config", expect, "true"]));
-
         let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
-        let found = marked_files(root, "", &limits, &cancel, Instant::now()).unwrap();
-        assert_eq!(
-            (found.count, found.sample),
-            (1, vec!["out/assume".to_string()])
-        );
+        let marked = || {
+            marked_files(root, "", &limits, &cancel, Instant::now())
+                .unwrap()
+                .sample
+        };
         let staging = Staging::default();
-        let text = diff(
-            root,
-            &["HEAD"],
-            "",
-            staging,
-            &limits,
-            &cancel,
-            Instant::now(),
-        )
-        .unwrap();
+        let shown = || {
+            diff(
+                root,
+                &["HEAD"],
+                "",
+                staging,
+                &limits,
+                &cancel,
+                Instant::now(),
+            )
+            .unwrap()
+        };
+        assert_eq!(marked(), ["out/assume"]);
+        let text = shown();
         assert!(
             text.contains("b/in/skip") && text.contains("b/out/back"),
             "{text}"
@@ -2799,6 +2801,14 @@ mod tests {
         assert!(
             !text.contains("out/assume") && !text.contains("out/absent"),
             "{text}"
+        );
+
+        let expect = "sparse.expectFilesOutsideOfPatterns";
+        assert!(git(root, &["config", expect, "true"]));
+        assert_eq!(shown(), "");
+        assert_eq!(
+            marked(),
+            ["in/skip", "out/absent", "out/assume", "out/back"]
         );
     }
 
