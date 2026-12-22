@@ -2909,6 +2909,20 @@ fn observe_drift(
         // The inner `Result` is deliberate: the watchdog must only report *its own* failure, so
         // the enumeration's classification survives to the match below instead of being flattened.
         let outcome = run_bounded_walk(child, "git ls-files", received_at, move || {
+            // On a tree already known to be too large for a stamp, skip the untracked scan: it is the
+            // slow part, and on this serial service it spends the time of any call queued behind it
+            // (issue #230).
+            if super::git::tracked_files_exceed_budget(
+                &owned_root,
+                &owned_limits,
+                &owned_cancel,
+                received_at,
+            ) {
+                return Ok(Ok(super::git::Enumeration {
+                    paths: Vec::new(),
+                    complete: false,
+                }));
+            }
             Ok(super::git::reviewable_paths(
                 &owned_root,
                 &owned_limits,
