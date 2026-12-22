@@ -598,8 +598,9 @@ pub struct MarkedFiles {
 /// The tracked files at or under `path` (empty for all) that the index marks `assume-unchanged` or
 /// `skip-worktree`. Git leaves an edit to one out of a diff and a status without saying so.
 ///
-/// A `skip-worktree` file that is not on disk is left out: a sparse checkout marks every file it does
-/// not check out. In one, Git itself drops the mark from a file that is there.
+/// In a sparse checkout `skip-worktree` marks what was not checked out, so those are left out: Git
+/// (2.36 or newer) drops that mark from any file that is on disk, whatever set it, and then compares the
+/// file. `ISOLATED_PREFIX` stops the repository from turning that off.
 pub fn marked_files(
     root: &Path,
     path: &str,
@@ -607,6 +608,15 @@ pub fn marked_files(
     cancel: &AtomicBool,
     received_at: Instant,
 ) -> Result<MarkedFiles, EvidenceError> {
+    let sparse = [
+        "config",
+        "--type=bool",
+        "--default=false",
+        "--get",
+        "core.sparseCheckout",
+    ]
+    .map(String::from);
+    let sparse = run(root, &sparse, limits, cancel, received_at)?.trim() == "true";
     let budget = super::core::child_budget(received_at)
         .min(Duration::from_millis(limits.operation_timeout_ms));
     let mut args = vec!["ls-files", "-v", "-z"];
@@ -614,18 +624,22 @@ pub fn marked_files(
         args.extend(["--", path]);
     }
     let mut found = MarkedFiles::default();
-    let mut on_disk = OnDisk::new(root);
     let mut entry: Vec<u8> = Vec::new();
-    // `<tag> <path>\0`: a lowercase tag is assume-unchanged, `S` skip-worktree.
+    // `<tag> <path>\0`: `S` is skip-worktree, and any tag in lowercase is also assume-unchanged.
     let mut finish = |entry: &[u8]| {
         let (Some(tag), Some(path)) = (entry.first(), entry.get(2..)) else {
             return;
         };
-        let path = String::from_utf8_lossy(path);
-        if tag.is_ascii_lowercase() || (*tag == b'S' && on_disk.has(&path)) {
+        let hidden = match tag {
+            b'S' | b's' => !sparse,
+            tag => tag.is_ascii_lowercase(),
+        };
+        if hidden {
             found.count += 1;
             if found.sample.len() < MARKED_SAMPLE {
-                found.sample.push(path.into_owned());
+                found
+                    .sample
+                    .push(String::from_utf8_lossy(path).into_owned());
             }
         }
     };
@@ -645,38 +659,6 @@ pub fn marked_files(
         Ok(())
     })?;
     Ok(found)
-}
-
-/// Whether files listed in index order exist, asking once for a directory that does not: a sparse
-/// checkout can leave out whole trees.
-struct OnDisk<'a> {
-    root: &'a Path,
-    /// The last directory found missing, with its trailing `/`.
-    missing: Option<String>,
-}
-
-impl<'a> OnDisk<'a> {
-    fn new(root: &'a Path) -> Self {
-        Self {
-            root,
-            missing: None,
-        }
-    }
-
-    fn has(&mut self, path: &str) -> bool {
-        if self.missing.as_deref().is_some_and(|m| path.starts_with(m)) {
-            return false;
-        }
-        if self.root.join(path).symlink_metadata().is_ok() {
-            return true;
-        }
-        self.missing = path
-            .match_indices('/')
-            .map(|(i, _)| &path[..=i])
-            .find(|dir| !self.root.join(dir).is_dir())
-            .map(str::to_string);
-        false
-    }
 }
 
 /// SHA-256 of blob `id`'s raw bytes, or `None` past `max` bytes. Blobs are immutable, so the same
@@ -1355,6 +1337,8 @@ const ISOLATED_PREFIX: &[&str] = &[
     "diff.autoRefreshIndex=false",
     "-c",
     "diff.submodule=short",
+    "-c",
+    "sparse.expectFilesOutsideOfPatterns=false",
 ];
 
 /// Passed to every command that compares submodules: only the commit one points to counts.
@@ -2706,24 +2690,13 @@ mod tests {
     }
 
     /// Issue #235: edits to a marked file are missing from a diff, so the marks themselves are reported.
-    /// A sparse checkout's absent files are not: nothing there can have been edited.
     #[test]
-    fn marked_files_are_found_unless_a_sparse_checkout_left_them_out() {
+    fn marked_files_are_found() {
         let Some(dir) = repo("evidence-marked") else {
             return;
         };
         let root = dir.as_path();
-        std::fs::create_dir_all(root.join("out/deep")).unwrap();
-        let files = [
-            "assume.txt",
-            "both.txt",
-            "gone.txt",
-            "out/deep/a",
-            "out/b",
-            "plain",
-            "skip.txt",
-        ];
-        for file in files {
+        for file in ["assume", "both", "gone", "plain", "skip"] {
             std::fs::write(root.join(file), "base\n").unwrap();
         }
         assert!(git(root, &["add", "."]));
@@ -2736,33 +2709,20 @@ mod tests {
         };
         assert!(marked("").is_empty());
 
-        let mark = |flag: &str, files: &[&str]| {
-            assert!(git(root, &[&["update-index", flag][..], files].concat()));
-        };
-        mark(
-            "--assume-unchanged",
-            &["assume.txt", "both.txt", "gone.txt"],
-        );
-        mark(
-            "--skip-worktree",
-            &["both.txt", "out/deep/a", "out/b", "skip.txt"],
-        );
-        for file in ["assume.txt", "both.txt", "skip.txt"] {
+        let assume = ["update-index", "--assume-unchanged", "assume", "both"];
+        assert!(git(root, &assume));
+        assert!(git(
+            root,
+            &["update-index", "--skip-worktree", "both", "gone", "skip"]
+        ));
+        for file in ["assume", "both", "skip"] {
             std::fs::write(root.join(file), "edit\n").unwrap();
         }
-        // A deletion Git was told not to look for, and files a sparse checkout would leave out.
-        std::fs::remove_file(root.join("gone.txt")).unwrap();
-        std::fs::remove_dir_all(root.join("out")).unwrap();
-        assert_eq!(
-            marked(""),
-            ["assume.txt", "both.txt", "gone.txt", "skip.txt"]
-        );
-        assert_eq!(marked("skip.txt"), ["skip.txt"]);
+        // Outside a sparse checkout, a deletion is hidden just like an edit.
+        std::fs::remove_file(root.join("gone")).unwrap();
+        assert_eq!(marked(""), ["assume", "both", "gone", "skip"]);
+        assert_eq!(marked("skip"), ["skip"]);
         assert!(marked("plain").is_empty());
-        // Put back by hand outside a sparse checkout, it is hidden like any other.
-        std::fs::create_dir(root.join("out")).unwrap();
-        std::fs::write(root.join("out/b"), "edit\n").unwrap();
-        assert_eq!(marked("out"), ["out/b"]);
 
         // The premise: Git shows none of this.
         let staging = Staging::default();
@@ -2778,6 +2738,68 @@ mod tests {
         .unwrap();
         assert_eq!(text, "");
         assert_eq!(status_entry_count(root, &limits).unwrap(), 0);
+    }
+
+    /// In a sparse checkout, a file left out is not reported and one that is on disk is compared, even
+    /// when the repository's config asks Git to go on ignoring it. An assume-unchanged file is hidden
+    /// there as anywhere.
+    #[test]
+    fn a_sparse_checkout_reports_no_absent_file_and_hides_no_present_one() {
+        let Some(dir) = repo("evidence-marked-sparse") else {
+            return;
+        };
+        let root = dir.as_path();
+        std::fs::create_dir_all(root.join("in")).unwrap();
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        for file in ["in/a", "in/skip", "out/absent", "out/assume", "out/back"] {
+            std::fs::write(root.join(file), "base\n").unwrap();
+        }
+        assert!(git(root, &["add", "."]));
+        assert!(git(root, &["commit", "-qm", "base"]));
+        if !git(root, &["sparse-checkout", "set", "in"]) {
+            eprintln!("skipping: this Git has no sparse-checkout");
+            return;
+        }
+        let assume = [
+            "update-index",
+            "--assume-unchanged",
+            "out/absent",
+            "out/assume",
+        ];
+        assert!(git(root, &assume));
+        assert!(git(root, &["update-index", "--skip-worktree", "in/skip"]));
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        for file in ["in/skip", "out/assume", "out/back"] {
+            std::fs::write(root.join(file), "edit\n").unwrap();
+        }
+        let expect = "sparse.expectFilesOutsideOfPatterns";
+        assert!(git(root, &["config", expect, "true"]));
+
+        let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
+        let found = marked_files(root, "", &limits, &cancel, Instant::now()).unwrap();
+        assert_eq!(
+            (found.count, found.sample),
+            (1, vec!["out/assume".to_string()])
+        );
+        let staging = Staging::default();
+        let text = diff(
+            root,
+            &["HEAD"],
+            "",
+            staging,
+            &limits,
+            &cancel,
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(
+            text.contains("b/in/skip") && text.contains("b/out/back"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("out/assume") && !text.contains("out/absent"),
+            "{text}"
+        );
     }
 
     /// The listing is read as a stream: past the text runner's output cap, with entries split between
