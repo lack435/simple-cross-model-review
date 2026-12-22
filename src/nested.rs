@@ -501,9 +501,17 @@ fn state_of(dir: &Path, limits: &crate::evidence::Limits, deadline: Instant) -> 
         Err(e) => return failed("resolving its fork point", e),
     };
     match (modified, ahead) {
-        // Clean, unless it has submodules: the count above does not look for edits inside one.
+        // Clean, unless there is something the count above does not look at.
         (0, Some(false)) => match crate::evidence::commits_submodules(dir, limits) {
-            Ok(false) => None,
+            Ok(false) => match crate::evidence::has_marked_files(dir, limits) {
+                Ok(false) => None,
+                Ok(true) => Some(State::Unknown(
+                    "it marks files assume-unchanged or skip-worktree, and Git does not report edits \
+                     to those"
+                        .to_string(),
+                )),
+                Err(e) => failed("looking for marked files", e),
+            },
             Ok(true) => Some(State::Unknown(
                 "it has submodules, and uncommitted edits inside a submodule are never checked"
                     .to_string(),
@@ -619,6 +627,21 @@ mod tests {
         assert!(
             matches!(&d.unserved[..], [u] if u.rel == "engine/"
                 && matches!(&u.state, State::Unknown(why) if why.contains("submodules"))),
+            "{:?}",
+            d.unserved
+        );
+    }
+
+    /// Issue #235: Git reports no edit to a marked file, so the repository cannot be called clean.
+    #[test]
+    fn a_nested_repository_with_a_marked_file_is_unknown_rather_than_clean() {
+        let l = layout("nested-marked");
+        git(&l.engine, &["update-index", "--assume-unchanged", "f.txt"]);
+        std::fs::write(l.engine.join("f.txt"), "edited").unwrap();
+        let d = scan(&l.primary, &[], &[]);
+        assert!(
+            matches!(&d.unserved[..], [u] if u.rel == "engine/"
+                && matches!(&u.state, State::Unknown(why) if why.contains("assume-unchanged"))),
             "{:?}",
             d.unserved
         );

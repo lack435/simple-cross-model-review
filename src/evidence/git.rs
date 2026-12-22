@@ -481,13 +481,13 @@ pub fn object_size(
         .map_err(|_| EvidenceError::new("provider_failed", "cat-file -s gave no size"))
 }
 
-/// Stream blob `id`'s raw bytes from `git cat-file blob` into `sink` (binary-safe; the text runner
-/// is not), with the same isolated configuration as every other command. Bounded like the runner
+/// Stream a Git command's raw output into `sink` (binary-safe and of any length; the text runner is
+/// neither), with the same isolated configuration as every other command. Bounded like the runner
 /// (#180 review f3): git runs in a kill-on-close job object, and passing `deadline`, a cancel, more
 /// than `max` bytes or a sink error drops the job, which kills it. `Ok(false)` means over `max`.
-fn cat_blob(
+fn stream(
     root: &Path,
-    id: &str,
+    args: &[&str],
     max: u64,
     deadline: Instant,
     cancel: &AtomicBool,
@@ -496,15 +496,13 @@ fn cat_blob(
     use std::io::Read;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    let what = describe(args);
     let fail = |m: String| EvidenceError::new("provider_failed", m);
     let bin = crate::reviewer::on_path("git").ok_or_else(|| fail("git is not on PATH".into()))?;
     let job = crate::winjob::JobObject::new()
         .ok_or_else(|| fail("no job object to contain git".into()))?;
     let mut command = Command::new(bin);
-    command
-        .args(ISOLATED_PREFIX)
-        .args(["cat-file", "blob", id])
-        .current_dir(root);
+    command.args(ISOLATED_PREFIX).args(args).current_dir(root);
     isolate_env(&mut command, root);
     command
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -535,13 +533,13 @@ fn cat_blob(
             }
         }
     });
-    let out_of_time = || fail(format!("git cat-file blob {id} ran out of time"));
+    let out_of_time = || fail(format!("`{what}` ran out of time"));
     let mut total: u64 = 0;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(EvidenceError::new(
                 "cancelled",
-                "the blob read was cancelled",
+                format!("`{what}` was cancelled"),
             ));
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -550,7 +548,7 @@ fn cat_blob(
         }
         match rx.recv_timeout(left.min(Duration::from_millis(100))) {
             Ok(Ok(chunk)) if chunk.is_empty() => break,
-            Ok(Err(e)) => return Err(fail(format!("reading git cat-file blob {id}: {e}"))),
+            Ok(Err(e)) => return Err(fail(format!("reading `{what}`: {e}"))),
             Ok(Ok(chunk)) => {
                 total += chunk.len() as u64;
                 if total > max {
@@ -560,17 +558,124 @@ fn cat_blob(
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(fail(format!("git cat-file blob {id} ended without EOF")))
+                return Err(fail(format!("`{what}` ended without EOF")))
             }
         }
     }
     loop {
         match child.try_wait().map_err(|e| fail(e.to_string()))? {
             Some(status) if status.success() => return Ok(true),
-            Some(_) => return Err(fail(format!("git cat-file blob {id} failed"))),
+            Some(_) => return Err(fail(format!("`{what}` failed"))),
             None if Instant::now() >= deadline => return Err(out_of_time()),
             None => std::thread::sleep(Duration::from_millis(10)),
         }
+    }
+}
+
+/// Stream blob `id`'s raw bytes into `sink`. `Ok(false)` means over `max`.
+fn cat_blob(
+    root: &Path,
+    id: &str,
+    max: u64,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    sink: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<bool, EvidenceError> {
+    stream(root, &["cat-file", "blob", id], max, deadline, cancel, sink)
+}
+
+/// How many marked paths [`marked_files`] names.
+const MARKED_SAMPLE: usize = 10;
+
+/// Tracked files whose edits Git does not look for (issue #235).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MarkedFiles {
+    pub count: usize,
+    /// The first [`MARKED_SAMPLE`] of them.
+    pub sample: Vec<String>,
+}
+
+/// The tracked files at or under `path` (empty for all) that the index marks `assume-unchanged` or
+/// `skip-worktree`. Git leaves an edit to one out of a diff and a status without saying so.
+///
+/// A `skip-worktree` file that is not on disk is left out: a sparse checkout marks every file it does
+/// not check out. In one, Git itself drops the mark from a file that is there.
+pub fn marked_files(
+    root: &Path,
+    path: &str,
+    limits: &Limits,
+    cancel: &AtomicBool,
+    received_at: Instant,
+) -> Result<MarkedFiles, EvidenceError> {
+    let budget = super::core::child_budget(received_at)
+        .min(Duration::from_millis(limits.operation_timeout_ms));
+    let mut args = vec!["ls-files", "-v", "-z"];
+    if !path.is_empty() {
+        args.extend(["--", path]);
+    }
+    let mut found = MarkedFiles::default();
+    let mut on_disk = OnDisk::new(root);
+    let mut entry: Vec<u8> = Vec::new();
+    // `<tag> <path>\0`: a lowercase tag is assume-unchanged, `S` skip-worktree.
+    let mut finish = |entry: &[u8]| {
+        let (Some(tag), Some(path)) = (entry.first(), entry.get(2..)) else {
+            return;
+        };
+        let path = String::from_utf8_lossy(path);
+        if tag.is_ascii_lowercase() || (*tag == b'S' && on_disk.has(&path)) {
+            found.count += 1;
+            if found.sample.len() < MARKED_SAMPLE {
+                found.sample.push(path.into_owned());
+            }
+        }
+    };
+    let deadline = Instant::now() + budget;
+    stream(root, &args, u64::MAX, deadline, cancel, |chunk| {
+        for piece in chunk.split_inclusive(|b| *b == 0) {
+            match piece.split_last() {
+                Some((0, rest)) if entry.is_empty() => finish(rest),
+                Some((0, rest)) => {
+                    entry.extend_from_slice(rest);
+                    finish(&entry);
+                    entry.clear();
+                }
+                _ => entry.extend_from_slice(piece),
+            }
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Whether files listed in index order exist, asking once for a directory that does not: a sparse
+/// checkout can leave out whole trees.
+struct OnDisk<'a> {
+    root: &'a Path,
+    /// The last directory found missing, with its trailing `/`.
+    missing: Option<String>,
+}
+
+impl<'a> OnDisk<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            missing: None,
+        }
+    }
+
+    fn has(&mut self, path: &str) -> bool {
+        if self.missing.as_deref().is_some_and(|m| path.starts_with(m)) {
+            return false;
+        }
+        if self.root.join(path).symlink_metadata().is_ok() {
+            return true;
+        }
+        self.missing = path
+            .match_indices('/')
+            .map(|(i, _)| &path[..=i])
+            .find(|dir| !self.root.join(dir).is_dir())
+            .map(str::to_string);
+        false
     }
 }
 
@@ -998,8 +1103,8 @@ pub fn show_toplevel(dir: &Path, limits: &Limits) -> Result<PathBuf, EvidenceErr
 /// How many entries `git status --porcelain` reports for the repository at `root`: modified, staged
 /// and untracked-not-ignored paths (issue #217). `status` runs `clean` filters on changed files, so they
 /// are disabled as for a diff ([`staging_overrides`]); a driver that cannot be is an error. Uncommitted
-/// edits inside a submodule are not counted ([`SUBMODULE_COMMIT_ONLY`]), so 0 is no proof of a clean
-/// tree when it [`commits_submodules`].
+/// edits inside a submodule are not counted ([`SUBMODULE_COMMIT_ONLY`]), nor are edits to
+/// [`marked_files`], so 0 is no proof of a clean tree when there are any of either.
 pub fn status_entry_count(root: &Path, limits: &Limits) -> Result<usize, EvidenceError> {
     let cancel = AtomicBool::new(false);
     let now = Instant::now();
@@ -2598,6 +2703,120 @@ mod tests {
         // The fixture is live: plain Git does rewrite it.
         assert!(git(root, &["diff", "HEAD"]));
         assert!(index() != before);
+    }
+
+    /// Issue #235: edits to a marked file are missing from a diff, so the marks themselves are reported.
+    /// A sparse checkout's absent files are not: nothing there can have been edited.
+    #[test]
+    fn marked_files_are_found_unless_a_sparse_checkout_left_them_out() {
+        let Some(dir) = repo("evidence-marked") else {
+            return;
+        };
+        let root = dir.as_path();
+        std::fs::create_dir_all(root.join("out/deep")).unwrap();
+        let files = [
+            "assume.txt",
+            "both.txt",
+            "gone.txt",
+            "out/deep/a",
+            "out/b",
+            "plain",
+            "skip.txt",
+        ];
+        for file in files {
+            std::fs::write(root.join(file), "base\n").unwrap();
+        }
+        assert!(git(root, &["add", "."]));
+        assert!(git(root, &["commit", "-qm", "base"]));
+        let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
+        let marked = |path: &str| {
+            let found = marked_files(root, path, &limits, &cancel, Instant::now()).unwrap();
+            assert_eq!(found.count, found.sample.len());
+            found.sample
+        };
+        assert!(marked("").is_empty());
+
+        let mark = |flag: &str, files: &[&str]| {
+            assert!(git(root, &[&["update-index", flag][..], files].concat()));
+        };
+        mark(
+            "--assume-unchanged",
+            &["assume.txt", "both.txt", "gone.txt"],
+        );
+        mark(
+            "--skip-worktree",
+            &["both.txt", "out/deep/a", "out/b", "skip.txt"],
+        );
+        for file in ["assume.txt", "both.txt", "skip.txt"] {
+            std::fs::write(root.join(file), "edit\n").unwrap();
+        }
+        // A deletion Git was told not to look for, and files a sparse checkout would leave out.
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        std::fs::remove_dir_all(root.join("out")).unwrap();
+        assert_eq!(
+            marked(""),
+            ["assume.txt", "both.txt", "gone.txt", "skip.txt"]
+        );
+        assert_eq!(marked("skip.txt"), ["skip.txt"]);
+        assert!(marked("plain").is_empty());
+        // Put back by hand outside a sparse checkout, it is hidden like any other.
+        std::fs::create_dir(root.join("out")).unwrap();
+        std::fs::write(root.join("out/b"), "edit\n").unwrap();
+        assert_eq!(marked("out"), ["out/b"]);
+
+        // The premise: Git shows none of this.
+        let staging = Staging::default();
+        let text = diff(
+            root,
+            &["HEAD"],
+            "",
+            staging,
+            &limits,
+            &cancel,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(text, "");
+        assert_eq!(status_entry_count(root, &limits).unwrap(), 0);
+    }
+
+    /// The listing is read as a stream: past the text runner's output cap, with entries split between
+    /// reads, every mark is counted and only the first few are named.
+    #[test]
+    fn marked_files_are_counted_on_an_index_larger_than_the_output_cap() {
+        let Some(dir) = repo("evidence-marked-large") else {
+            return;
+        };
+        let root = dir.as_path();
+        std::fs::write(root.join("x"), "x\n").unwrap();
+        assert!(git(root, &["add", "x"]));
+        let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
+        let id = object_id(root, "", "x", &limits, &cancel, Instant::now())
+            .unwrap()
+            .unwrap();
+        let long = "n".repeat(180);
+        let entries: String = (0..50_000)
+            .map(|i| format!("100644 {id} 0\t{long}{i:05}\n"))
+            .collect();
+        std::fs::write(root.join(".git/entries"), entries).unwrap();
+        let bin = crate::reviewer::on_path("git").unwrap();
+        let fed = Command::new(bin)
+            .args(["update-index", "--index-info"])
+            .current_dir(root)
+            .stdin(std::fs::File::open(root.join(".git/entries")).unwrap())
+            .status()
+            .unwrap();
+        assert!(fed.success());
+        let marks: Vec<String> = (0..50_000)
+            .step_by(4_000)
+            .map(|i| format!("{long}{i:05}"))
+            .collect();
+        let mut args = vec!["update-index", "--assume-unchanged"];
+        args.extend(marks.iter().map(String::as_str));
+        assert!(git(root, &args));
+        let found = marked_files(root, "", &limits, &cancel, Instant::now()).unwrap();
+        assert_eq!(found.count, marks.len());
+        assert_eq!(found.sample, marks[..MARKED_SAMPLE]);
     }
 
     #[test]
