@@ -307,9 +307,8 @@ fn untracked_by_ls_files(
 /// - A filter driver cannot be disabled. Unlike `ls-files`, `status` compares changed files' content
 ///   and so runs `clean` filters; they are disabled exactly as for a diff ([`staging_overrides`]).
 ///
-/// `status` also reads objects, which `ls-files` does not, and in a partial clone a missing one would be
-/// fetched through the remote's configured programs. `--no-lazy-fetch` makes that an error instead, as
-/// it is in a Git too old (before 2.45) to know the option; either way the caller uses `ls-files`.
+/// `status` also reads objects, which `ls-files` does not. In a partial clone a missing one is an error,
+/// never a fetch ([`isolate_env`]), and the caller then uses `ls-files`.
 ///
 /// The untracked cache is turned off so that nothing remembered from an earlier scan can hide a new
 /// file. Submodules are ignored because only their own state, never an entry here, depends on them.
@@ -335,7 +334,6 @@ fn untracked_by_status(
         [
             "-c",
             "core.untrackedCache=false",
-            "--no-lazy-fetch",
             "status",
             "--porcelain",
             "-z",
@@ -1137,9 +1135,17 @@ fn run_classified(
         )));
     }
     if !output.success {
+        let mut message = output.diagnostics();
+        // A quiet probe explains nothing, so there is nothing to add to; `config` is the check itself.
+        if args.first() != Some(&"config")
+            && !output.stderr.trim().is_empty()
+            && is_partial_clone(root, limits, cancel, received_at)
+        {
+            message.push_str(PARTIAL_CLONE_HINT);
+        }
         return Err(GitFailure::Failed(EvidenceError::new(
             "provider_failed",
-            output.diagnostics(),
+            message,
         )));
     }
     if output.stdout_truncated || output.stdout_incomplete || output.stdout_lossy {
@@ -1151,8 +1157,26 @@ fn run_classified(
     Ok(output.stdout)
 }
 
-/// A Git command for an error message: the subcommand and its long flags. `-c` overrides, options
-/// before the subcommand, flag values, object ids and paths are left out.
+/// Added to a failed command's message in a partial clone, where Git's own words for a missing object
+/// ("bad tree object") do not say why it is missing or what to do about it.
+const PARTIAL_CLONE_HINT: &str = "\n\nThis repository is a partial clone, and the evidence service never \
+     fetches a missing object. If one is missing, the user can fetch them all before the review with \
+     `git fetch --refetch --no-filter <remote>` (Git 2.36 or newer).";
+
+/// Whether the repository's configuration makes it a partial clone. Unanswerable is `false`.
+fn is_partial_clone(
+    root: &Path,
+    limits: &Limits,
+    cancel: &AtomicBool,
+    received_at: Instant,
+) -> bool {
+    let keys = r"^(extensions\.partialclone|remote\..*\.promisor)$";
+    let args = ["config", "--get-regexp", keys];
+    run_classified(root, &args, limits, cancel, received_at).is_ok()
+}
+
+/// A Git command for an error message: the subcommand and its long flags. `-c` overrides, flag
+/// values, object ids and paths are left out.
 fn describe(args: &[&str]) -> String {
     let mut words = vec!["git"];
     let mut rest = args.iter().copied();
@@ -1162,7 +1186,6 @@ fn describe(args: &[&str]) -> String {
                 rest.next();
             }
             "--" => break,
-            _ if words.len() == 1 && arg.starts_with('-') => {}
             _ if words.len() == 1 => words.push(arg),
             _ if arg.starts_with("--") => words.push(arg.split('=').next().unwrap_or(arg)),
             _ => {}
@@ -1271,11 +1294,21 @@ fn pinned(root: &Path) -> Option<Layout> {
         .map(|(_, layout)| layout.clone())
 }
 
-/// Remove [`SCRUBBED_ENV`] from `command`, then pin it to `root`'s layout if one is registered.
+/// Remove [`SCRUBBED_ENV`] from `command`, forbid it to fetch, then pin it to `root`'s layout if one is
+/// registered.
+///
+/// In a partial clone, Git fetches a missing object on demand, through a remote whose configuration can
+/// name a program to run (issue #232). `GIT_NO_LAZY_FETCH` makes a missing object an error instead. A
+/// Git too old to know it (it came with 2.45) still starts the fetch, but `GIT_ALLOW_PROTOCOL`, set to
+/// allow none, stops that before it connects, and no repository configuration overrides it. Both reach
+/// the Git processes Git itself starts, as for a submodule.
 pub(crate) fn isolate_env(command: &mut Command, root: &Path) {
     for key in SCRUBBED_ENV {
         command.env_remove(key);
     }
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "");
     if let Some(layout) = pinned(root) {
         command
             .env("GIT_DIR", &layout.git_dir)
@@ -2203,20 +2236,18 @@ mod tests {
         }
     }
 
-    /// `git status` reads objects, which `ls-files` never did, and a partial clone fetches a missing one
-    /// through its remote's configured `uploadpack`. The scan must start no such program, and must
-    /// still list the untracked files.
-    #[test]
-    fn the_untracked_scan_starts_no_fetch_in_a_partial_clone() {
-        let Some(dir) = repo("evidence-untracked-lazy-fetch") else {
-            return;
-        };
+    /// A partial clone that has lost HEAD's tree, as a treeless clone would not have it yet, with a file
+    /// `new.txt` untracked. Fetching the tree would run a program that leaves the returned marker.
+    fn partial_clone_missing_a_tree(
+        tag: &str,
+    ) -> Option<(crate::testutil::TempDir, std::path::PathBuf)> {
+        let dir = repo(tag)?;
         let root = dir.as_path();
         std::fs::create_dir(root.join("remote")).unwrap();
         std::fs::write(root.join("a.txt"), "a").unwrap();
         assert!(git(root, &["add", "."]));
         assert!(git(root, &["commit", "-qm", "base"]));
-        let marker = root.join("fetch.marker");
+        let marker = root.join(".git/fetch.marker");
         let program = format!(
             "touch '{}'; false",
             marker.to_string_lossy().replace('\\', "/")
@@ -2227,20 +2258,33 @@ mod tests {
             ("remote.origin.url", "./remote"),
             ("remote.origin.promisor", "true"),
             ("remote.origin.uploadpack", program.as_str()),
+            ("protocol.allow", "always"),
         ] {
             assert!(git(root, &["config", key, value]), "{key}");
         }
-        // Lose HEAD's tree, as a treeless clone would not have it yet.
-        let limits = Limits::default();
-        let cancel = AtomicBool::new(false);
         let args = ["rev-parse", "HEAD^{tree}"];
-        let tree = run_classified(root, &args, &limits, &cancel, Instant::now()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let tree =
+            run_classified(root, &args, &Limits::default(), &cancel, Instant::now()).unwrap();
         let (fan, rest) = tree.trim().split_at(2);
         let object = root.join(".git/objects").join(fan).join(rest);
         std::fs::rename(&object, root.join(".git/lost-tree")).unwrap();
         std::fs::write(root.join("new.txt"), "x").unwrap();
+        Some((dir, marker))
+    }
 
-        let (paths, complete) = untracked_paths(root, &limits, &cancel, Instant::now()).unwrap();
+    /// `git status` reads objects, which `ls-files` never did. With one missing from a partial clone,
+    /// the scan must start no fetch and must still list the untracked files.
+    #[test]
+    fn the_untracked_scan_starts_no_fetch_in_a_partial_clone() {
+        let Some((dir, marker)) = partial_clone_missing_a_tree("evidence-untracked-lazy-fetch")
+        else {
+            return;
+        };
+        let root = dir.as_path();
+        let cancel = AtomicBool::new(false);
+        let (paths, complete) =
+            untracked_paths(root, &Limits::default(), &cancel, Instant::now()).unwrap();
         assert_eq!(paths, ["new.txt"]);
         assert!(complete);
         assert!(!marker.exists());
@@ -2249,12 +2293,77 @@ mod tests {
         assert!(marker.exists());
     }
 
+    /// Issue #232: a command that needs an object a partial clone lacks fails, saying why, and fetches
+    /// nothing, since the fetch runs programs the repository's configuration names.
+    #[test]
+    fn a_missing_object_in_a_partial_clone_is_an_error_and_never_a_fetch_issue_232() {
+        let Some((dir, marker)) = partial_clone_missing_a_tree("evidence-lazy-fetch") else {
+            return;
+        };
+        let root = dir.as_path();
+        let limits = Limits::default();
+        let cancel = AtomicBool::new(false);
+        let now = Instant::now();
+        let head = resolve_commit(root, "HEAD", &limits, &cancel, now)
+            .unwrap()
+            .unwrap();
+        let staging = Staging::default();
+        for (what, result) in [
+            (
+                "diff",
+                diff(root, &[&head], "", staging, &limits, &cancel, now),
+            ),
+            ("revision", revision(root, &head, "", &limits, &cancel, now)),
+        ] {
+            let error = result.expect_err(what);
+            assert_eq!(error.code, "provider_failed", "{what}");
+            assert!(
+                error.message.contains("is a partial clone"),
+                "{what}: {}",
+                error.message
+            );
+            assert!(!marker.exists(), "{what} started a fetch");
+        }
+
+        // Each of the two settings is enough alone, so a Git that ignores `GIT_NO_LAZY_FETCH` is covered.
+        let bin = crate::reviewer::on_path("git").unwrap();
+        for dropped in ["GIT_NO_LAZY_FETCH", "GIT_ALLOW_PROTOCOL"] {
+            let mut command = Command::new(&bin);
+            command.args(["diff", "HEAD"]).current_dir(root);
+            isolate_env(&mut command, root);
+            command.env_remove(dropped);
+            assert!(!command.output().unwrap().status.success());
+            assert!(!marker.exists(), "without {dropped}");
+        }
+        // The fixture is live: with neither, the program runs.
+        let _ = git(root, &["diff", "HEAD"]);
+        assert!(marker.exists());
+    }
+
+    /// The explanation is for partial clones only: an ordinary failure keeps Git's own words.
+    #[test]
+    fn an_ordinary_failure_does_not_mention_partial_clones() {
+        let Some(dir) = repo("evidence-not-partial") else {
+            return;
+        };
+        let cancel = AtomicBool::new(false);
+        let absent = "0123456789012345678901234567890123456789";
+        let limits = Limits::default();
+        let error =
+            revision(dir.as_path(), absent, "", &limits, &cancel, Instant::now()).unwrap_err();
+        assert_eq!(error.code, "provider_failed");
+        assert!(
+            !error.message.contains("partial clone"),
+            "{}",
+            error.message
+        );
+    }
+
     #[test]
     fn an_error_names_a_git_command_without_its_overrides_values_or_paths() {
         let args = [
             "-c",
             "core.autocrlf=true",
-            "--no-lazy-fetch",
             "diff",
             "--numstat",
             "-z",
