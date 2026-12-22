@@ -187,6 +187,7 @@ pub fn revision(
         "show".to_string(),
         "--no-ext-diff".to_string(),
         "--no-textconv".to_string(),
+        SUBMODULE_COMMIT_ONLY.to_string(),
         "--format=fuller".to_string(),
         "--stat".to_string(),
         "--patch".to_string(),
@@ -225,6 +226,7 @@ pub fn diff(
         "diff".to_string(),
         "--no-ext-diff".to_string(),
         "--no-textconv".to_string(),
+        SUBMODULE_COMMIT_ONLY.to_string(),
     ]);
     args.extend(spec.iter().map(|s| s.to_string()));
     if !path.is_empty() {
@@ -386,6 +388,7 @@ pub fn binary_changes(
             "--find-renames=50%".to_string(),
             "--no-ext-diff".to_string(),
             "--no-textconv".to_string(),
+            SUBMODULE_COMMIT_ONLY.to_string(),
         ]);
         args.extend(spec.iter().map(|s| s.to_string()));
         run(root, &args, limits, cancel, received_at)
@@ -635,6 +638,7 @@ pub fn numstat(
         "--numstat".to_string(),
         "--no-ext-diff".to_string(),
         "--no-textconv".to_string(),
+        SUBMODULE_COMMIT_ONLY.to_string(),
     ]);
     args.extend(spec.iter().map(|s| s.to_string()));
     if !path.is_empty() {
@@ -992,10 +996,22 @@ pub fn show_toplevel(dir: &Path, limits: &Limits) -> Result<PathBuf, EvidenceErr
 }
 
 /// How many entries `git status --porcelain` reports for the repository at `root`: modified, staged
-/// and untracked-not-ignored paths (issue #217).
+/// and untracked-not-ignored paths (issue #217). `status` runs `clean` filters on changed files, so they
+/// are disabled as for a diff ([`staging_overrides`]); a driver that cannot be is an error.
 pub fn status_entry_count(root: &Path, limits: &Limits) -> Result<usize, EvidenceError> {
-    let args = ["status", "--porcelain", "--untracked-files=normal"].map(String::from);
-    let out = run(root, &args, limits, &AtomicBool::new(false), Instant::now())?;
+    let cancel = AtomicBool::new(false);
+    let now = Instant::now();
+    let mut args = staging_overrides(root, &["HEAD"], Staging::default(), limits, &cancel, now)?;
+    args.extend(
+        [
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            SUBMODULE_COMMIT_ONLY,
+        ]
+        .map(String::from),
+    );
+    let out = run(root, &args, limits, &cancel, now)?;
     Ok(out.lines().filter(|l| !l.trim().is_empty()).count())
 }
 
@@ -1204,6 +1220,12 @@ fn describe(args: &[&str]) -> String {
 ///   measured cases (status, ls-files, full diff, a junction); real symlinks were not tested. It runs
 ///   no program, and on a cache miss it lists the parent directory's metadata, which only answers
 ///   git's own `lstat`. See `docs/git-fscache-plan.md`. A git without fscache ignores the key.
+/// - `log.showSignature=false`: with it on, showing a signed commit runs the configured `gpg.program`.
+/// - `diff.autoRefreshIndex=false`: `git diff` otherwise rewrites the index of the repository it reads,
+///   `GIT_OPTIONAL_LOCKS` or not, which also starts a hook defined in config (`hook.<name>.command`,
+///   seen on Git 2.54), where `core.hooksPath` has no say.
+/// - `diff.submodule=short`: `diff` would run `git diff` inside each submodule, under that submodule's
+///   own config, `diff.external` included.
 const ISOLATED_PREFIX: &[&str] = &[
     "--no-pager",
     "-c",
@@ -1212,7 +1234,21 @@ const ISOLATED_PREFIX: &[&str] = &[
     "core.hooksPath=NUL",
     "-c",
     "core.fscache=true",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "diff.autoRefreshIndex=false",
+    "-c",
+    "diff.submodule=short",
 ];
+
+/// Passed to every command that compares submodules: only the commit one points to counts.
+///
+/// Looking for uncommitted edits inside a submodule means running `git status` in it, which runs filter
+/// programs named in that submodule's own config; the overrides here cover only the drivers the outer
+/// repository configures. Being a flag, it also outranks `submodule.<name>.ignore`, which even a
+/// committed `.gitmodules` can set to `all` to hide a submodule's change of commit from the diff.
+const SUBMODULE_COMMIT_ONLY: &str = "--ignore-submodules=dirty";
 
 /// Inherited variables that point git at another repository, object store, index or history file,
 /// or inject configuration (issue #218). Every git child the evidence code spawns has them removed,
@@ -2357,6 +2393,201 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    /// A shell command that leaves `marker` behind, as a repository would configure it.
+    fn leaves(marker: &Path) -> String {
+        format!("touch '{}'", marker.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// A submodule's own config names a filter and an external diff, the outer repository asks for
+    /// submodule diffs, and a committed `.gitmodules` asks to hide the submodule. No program may run,
+    /// and the submodule's change of commit must still show.
+    #[test]
+    fn a_submodule_runs_no_program_and_cannot_hide_its_change_of_commit() {
+        let Some(dir) = repo("evidence-submodule-programs") else {
+            return;
+        };
+        let (sub, root) = (
+            dir.as_path().join("sub-origin"),
+            dir.as_path().join("super"),
+        );
+        for (repository, file) in [(&sub, "a.sec"), (&root, "t.txt")] {
+            std::fs::create_dir(repository).unwrap();
+            std::fs::write(repository.join(file), "base\n").unwrap();
+            assert!(git(repository, &["init", "-q"]));
+            assert!(git(repository, &["add", "."]));
+            assert!(git(repository, &["commit", "-qm", "base"]));
+        }
+        let add = ["submodule", "add", "-q", "../sub-origin", "mod"];
+        assert!(git(&root, &add));
+        let hide = ["config", "-f", ".gitmodules", "submodule.mod.ignore", "all"];
+        assert!(git(&root, &hide));
+        assert!(git(&root, &["commit", "-qam", "add mod"]));
+        let module = root.join("mod");
+        std::fs::write(module.join("b.txt"), "more\n").unwrap();
+        assert!(git(&module, &["add", "."]));
+        assert!(git(&module, &["commit", "-qm", "second"]));
+        assert!(git(&root, &["add", "-f", "mod"]));
+        assert!(git(&root, &["commit", "-qm", "bump mod"]));
+
+        let marker = dir.as_path().join("ran.marker");
+        assert!(git(&root, &["config", "diff.submodule", "diff"]));
+        assert!(git(
+            &module,
+            &["config", "filter.evil.clean", &leaves(&marker)]
+        ));
+        assert!(git(&module, &["config", "diff.external", &leaves(&marker)]));
+        std::fs::write(module.join(".gitattributes"), "*.sec filter=evil\n").unwrap();
+        // The same length as the committed text, so only its content can tell them apart.
+        std::fs::write(module.join("a.sec"), "diff\n").unwrap();
+
+        let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
+        let now = Instant::now();
+        let staging = Staging::default();
+        let commit = |rev: &str| {
+            resolve_commit(&root, rev, &limits, &cancel, now)
+                .unwrap()
+                .unwrap()
+        };
+        let (before, head) = (commit("HEAD~1"), commit("HEAD"));
+        for spec in [&[before.as_str()][..], &[before.as_str(), head.as_str()]] {
+            let text = diff(&root, spec, "", staging, &limits, &cancel, now).unwrap();
+            assert!(text.contains("+Subproject commit "), "{spec:?}: {text}");
+            assert!(!text.contains("-dirty"), "{spec:?}: {text}");
+            let (files, ..) = numstat(&root, spec, "", staging, &limits, &cancel, now).unwrap();
+            assert_eq!(files, 1, "{spec:?}");
+            binary_changes(&root, spec, staging, &limits, &cancel, now).unwrap();
+        }
+        let shown = revision(&root, &head, "", &limits, &cancel, now).unwrap();
+        assert!(shown.contains("+Subproject commit "), "{shown}");
+        // Its uncommitted edits are not counted, and nothing else changed.
+        assert_eq!(status_entry_count(&root, &limits).unwrap(), 0);
+        assert!(!marker.exists());
+
+        // The fixture is live: plain Git runs a program for both kinds of diff.
+        for args in [
+            &["diff", "--ignore-submodules=none", "HEAD"][..],
+            &["diff", "--ignore-submodules=none", "HEAD~1", "HEAD"],
+        ] {
+            let _ = git(&root, args);
+            assert!(marker.exists(), "{args:?}");
+            std::fs::remove_file(&marker).unwrap();
+        }
+    }
+
+    /// The nested-repository check runs `git status` in a repository nobody declared (issue #217), so
+    /// that repository's filters must not run. One that cannot be disabled is an error, not a count.
+    #[test]
+    fn counting_status_entries_runs_no_configured_filter_program() {
+        for (driver, disabled) in [("evil", true), ("evil=driver", false)] {
+            let Some(dir) = repo("evidence-status-count-filter") else {
+                return;
+            };
+            let root = dir.as_path();
+            std::fs::write(root.join("a.sec"), "base\n").unwrap();
+            assert!(git(root, &["add", "."]));
+            assert!(git(root, &["commit", "-qm", "base"]));
+            let attributes = format!("*.sec filter={driver}\n");
+            std::fs::write(root.join(".gitattributes"), attributes).unwrap();
+            let marker = root.join(".git/ran.marker");
+            let key = format!("filter.{driver}.clean");
+            assert!(git(root, &["config", &key, &leaves(&marker)]));
+            std::fs::write(root.join("a.sec"), "diff\n").unwrap();
+            let count = status_entry_count(root, &Limits::default());
+            assert_eq!(count.ok(), disabled.then_some(2), "{driver}");
+            assert!(!marker.exists(), "{driver}");
+            let _ = git(root, &["status"]);
+            assert!(marker.exists(), "{driver}");
+        }
+    }
+
+    /// Showing a signed commit can run the configured `gpg.program`, and any author can push a commit
+    /// that carries a signature.
+    #[test]
+    fn showing_a_signed_commit_runs_no_configured_signature_program() {
+        let Some(dir) = repo("evidence-show-signature") else {
+            return;
+        };
+        let root = dir.as_path();
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        assert!(git(root, &["add", "."]));
+        assert!(git(root, &["commit", "-qm", "base"]));
+        let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
+        let now = Instant::now();
+        let args = ["rev-parse", "HEAD^{tree}"];
+        let tree = run_classified(root, &args, &limits, &cancel, now).unwrap();
+        let commit = format!(
+            "tree {}\nauthor t <t@example.com> 1700000000 +0000\n\
+             committer t <t@example.com> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\nsigned\n",
+            tree.trim()
+        );
+        std::fs::write(root.join(".git/signed"), commit).unwrap();
+        let args = ["hash-object", "-t", "commit", "-w", ".git/signed"];
+        let signed = run_classified(root, &args, &limits, &cancel, now).unwrap();
+        let signed = signed.trim();
+        let marker = root.join(".git/ran.marker");
+        let program = root.join(".git/verify.sh");
+        std::fs::write(&program, format!("#!/bin/sh\n{}\n", leaves(&marker))).unwrap();
+        let program = program.to_string_lossy().replace('\\', "/");
+        assert!(git(root, &["config", "gpg.program", &program]));
+        assert!(git(root, &["config", "log.showSignature", "true"]));
+
+        let shown = revision(root, signed, "", &limits, &cancel, now).unwrap();
+        assert!(shown.contains("signed"), "{shown}");
+        history(root, "", signed, &limits, &cancel, now).unwrap();
+        assert!(!marker.exists());
+        let _ = git(root, &["show", signed]);
+        assert!(marker.exists());
+    }
+
+    /// `git diff` refreshes the index of a file whose timestamp alone changed, which would write to the
+    /// reviewed repository and, on a Git with hooks in config, run one.
+    #[test]
+    fn a_diff_never_writes_the_index() {
+        let Some(dir) = repo("evidence-diff-index") else {
+            return;
+        };
+        let root = dir.as_path();
+        let file = root.join("a.txt");
+        std::fs::write(&file, "a\n").unwrap();
+        assert!(git(root, &["add", "."]));
+        assert!(git(root, &["commit", "-qm", "base"]));
+        let marker = root.join(".git/ran.marker");
+        assert!(git(
+            root,
+            &["config", "hook.evil.command", &leaves(&marker)]
+        ));
+        assert!(git(
+            root,
+            &["config", "hook.evil.event", "post-index-change"]
+        ));
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let handle = std::fs::File::options().write(true).open(&file).unwrap();
+        handle.set_modified(old).unwrap();
+        drop(handle);
+
+        let index = || std::fs::read(root.join(".git/index")).unwrap();
+        let before = index();
+        let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
+        let staging = Staging::default();
+        let text = diff(
+            root,
+            &["HEAD"],
+            "",
+            staging,
+            &limits,
+            &cancel,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(text, "");
+        assert!(index() == before, "the diff rewrote the index");
+        assert!(!marker.exists());
+        // The fixture is live: plain Git does rewrite it.
+        assert!(git(root, &["diff", "HEAD"]));
+        assert!(index() != before);
     }
 
     #[test]

@@ -3584,6 +3584,15 @@ fn compose_resolved(
     out.push_str(&format!(
         "# repository_diff base {base_source} = {base_token}\n\n"
     ));
+    // Git would mark an edited submodule `-dirty`; the diff cannot ask (see `SUBMODULE_COMMIT_ONLY`), so
+    // the reviewer must not read its absence as "no edits". Said for every head, because the converged
+    // hook compares the served text with the committed change's.
+    if root.join(".gitmodules").exists() {
+        out.push_str(
+            "# note: a submodule is shown only by the commit it points to; uncommitted edits inside \
+             one are never checked\n\n",
+        );
+    }
     out.push_str(&tracked);
     if compose_untracked {
         let (paths, listing_complete) =
@@ -5510,6 +5519,41 @@ mod tests {
             committed
         );
         assert_ne!(served_digest(root, &base, SOURCE, None), committed);
+    }
+
+    /// A repository with submodules tells the reviewer what the diff leaves out about them, and the
+    /// served text still matches the committed change, or its converged hook would never fire.
+    #[test]
+    fn a_diff_says_submodule_edits_are_unchecked_and_still_binds() {
+        let Some((dir, base, head)) = binding_repo("binding-submodule-note", &[], "\n") else {
+            eprintln!("skipping: git unavailable");
+            return;
+        };
+        let root = dir.as_path();
+        let compose = |head: &DiffEndpoint| {
+            compose_resolved(
+                root,
+                base.clone(),
+                SOURCE.to_string(),
+                head,
+                "",
+                Staging::default(),
+                None,
+                &Limits::default(),
+                &AtomicBool::new(false),
+                Instant::now(),
+            )
+            .unwrap()
+            .text
+        };
+        let note = "uncommitted edits inside one are never checked";
+        assert!(!compose(&DiffEndpoint::Worktree).contains(note));
+        // Ignored, so that the file itself is no part of either diff.
+        fs::write(root.join(".git/info/exclude"), ".gitmodules\n").unwrap();
+        fs::write(root.join(".gitmodules"), "").unwrap();
+        let served = compose(&DiffEndpoint::Worktree);
+        assert!(served.contains(note), "{served}");
+        assert_eq!(served, compose(&DiffEndpoint::Commit(head)));
     }
 
     /// Issue #150: an LFS-tracked file committed as its pointer. Whether the working copy holds the
