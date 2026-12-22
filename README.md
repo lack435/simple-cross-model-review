@@ -638,6 +638,11 @@ fix. This applies to the working root, a per-call `root`, and every companion. T
 in depth, not a full confinement: deeper links (under `refs`, or individual object files, including
 hard links) are not inspected; see `docs/git-metadata-confinement-plan.md`.
 
+In a **partial clone** (`git clone --filter=...`), evidence commands never fetch a missing object
+(issue #232): the fetch would run whatever program the repository's own remote configuration names. A
+diff that needs one fails with an error saying so, and is never served shorter. To review such a
+clone, fetch what is missing first with `git fetch --refetch --no-filter <remote>` (Git 2.36 or newer).
+
 `REVIEWER_BUSY` is a transient refusal, not a setup problem: the Claude CLI reported that another
 Claude Code process held its OAuth refresh lock, so it failed before any model call. Nothing in the
 session changed. The server absorbs the usual case itself: it waits and relaunches the reviewer up
