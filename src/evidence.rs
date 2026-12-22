@@ -682,8 +682,8 @@ pub use core::{
     branch_base, committed_change_digest, open_contained_file, resolve_head, untracked_binaries,
 };
 pub use git::{
-    ignores_untracked, list_worktrees, show_toplevel, status_entry_count, tracks_under,
-    untracked_directories, upstream_fork_point,
+    commits_submodules, ignores_untracked, list_worktrees, show_toplevel, status_entry_count,
+    tracks_under, untracked_directories, upstream_fork_point,
 };
 
 /// Whether an MCP server name is one of this server's evidence servers: the working root's

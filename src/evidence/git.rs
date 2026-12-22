@@ -997,7 +997,9 @@ pub fn show_toplevel(dir: &Path, limits: &Limits) -> Result<PathBuf, EvidenceErr
 
 /// How many entries `git status --porcelain` reports for the repository at `root`: modified, staged
 /// and untracked-not-ignored paths (issue #217). `status` runs `clean` filters on changed files, so they
-/// are disabled as for a diff ([`staging_overrides`]); a driver that cannot be is an error.
+/// are disabled as for a diff ([`staging_overrides`]); a driver that cannot be is an error. Uncommitted
+/// edits inside a submodule are not counted ([`SUBMODULE_COMMIT_ONLY`]), so 0 is no proof of a clean
+/// tree when it [`commits_submodules`].
 pub fn status_entry_count(root: &Path, limits: &Limits) -> Result<usize, EvidenceError> {
     let cancel = AtomicBool::new(false);
     let now = Instant::now();
@@ -1013,6 +1015,14 @@ pub fn status_entry_count(root: &Path, limits: &Limits) -> Result<usize, Evidenc
     );
     let out = run(root, &args, limits, &cancel, now)?;
     Ok(out.lines().filter(|l| !l.trim().is_empty()).count())
+}
+
+/// Whether HEAD at `root` records any submodule. `-d` leaves files out, so the listing stays small on a
+/// large tree.
+pub fn commits_submodules(root: &Path, limits: &Limits) -> Result<bool, EvidenceError> {
+    let args = ["ls-tree", "-r", "-d", "-z", "HEAD"].map(String::from);
+    let out = run(root, &args, limits, &AtomicBool::new(false), Instant::now())?;
+    Ok(out.split('\0').any(|entry| entry.starts_with("160000 ")))
 }
 
 /// `merge-base(HEAD, @{upstream})` for the repository at `root`, or `None` when HEAD or its upstream
