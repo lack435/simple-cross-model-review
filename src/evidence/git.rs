@@ -494,6 +494,7 @@ fn stream(
     mut sink: impl FnMut(&[u8]) -> std::io::Result<()>,
 ) -> Result<bool, EvidenceError> {
     use std::io::Read;
+    use std::os::windows::process::CommandExt;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{sync_channel, RecvTimeoutError};
     let what = describe(args);
@@ -511,9 +512,17 @@ fn stream(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let mut child = job
-        .spawn_in_job_with_flags(&mut command, crate::hook::CREATE_NO_WINDOW)
+    // Assigned right after it starts, like every other evidence command, not created suspended inside
+    // the job: finding the thread to resume means listing every thread on the machine, which took up to
+    // 3 s on a busy one, and each diff streams once.
+    let mut child = command
+        .creation_flags(crate::hook::CREATE_NO_WINDOW)
+        .spawn()
         .map_err(|e| fail(e.to_string()))?;
+    if !job.assign(&child) {
+        let _ = child.kill();
+        return Err(fail("could not contain git in a job object".into()));
+    }
     let mut out = child
         .stdout
         .take()
@@ -593,6 +602,9 @@ pub struct MarkedFiles {
     pub count: usize,
     /// Up to [`MARKED_SAMPLE`] of them, as examples.
     pub sample: Vec<String>,
+    /// Whether any path listed is a submodule, whose uncommitted edits are not looked for either
+    /// ([`SUBMODULE_COMMIT_ONLY`]). The same listing says so.
+    pub submodules: bool,
 }
 
 /// The tracked files at or under `path` (empty for all) that the index marks `assume-unchanged` or
@@ -611,18 +623,22 @@ pub fn marked_files(
 ) -> Result<MarkedFiles, EvidenceError> {
     let budget = super::core::child_budget(received_at)
         .min(Duration::from_millis(limits.operation_timeout_ms));
-    let mut args = vec!["ls-files", "-v", "-z"];
+    let mut args = vec!["ls-files", "-v", "-s", "-z"];
     if !path.is_empty() {
         args.extend(["--", path]);
     }
     let mut found = MarkedFiles::default();
     let mut skipped = MarkedFiles::default();
     let mut entry: Vec<u8> = Vec::new();
-    // `<tag> <path>\0`: `S` is skip-worktree, and any tag in lowercase is also assume-unchanged.
+    let mut submodules = false;
+    // `<tag> <mode> <id> <stage>\t<path>\0`: `S` is skip-worktree, and any tag in lowercase is also
+    // assume-unchanged.
     let mut finish = |entry: &[u8]| {
-        let (Some(tag), Some(path)) = (entry.first(), entry.get(2..)) else {
+        let mut halves = entry.splitn(2, |b| *b == b'\t');
+        let (Some([tag, b' ', mode @ ..]), Some(path)) = (halves.next(), halves.next()) else {
             return;
         };
+        submodules |= mode.starts_with(b"160000 ");
         let into = match tag {
             b'S' | b's' => &mut skipped,
             tag if tag.is_ascii_lowercase() => &mut found,
@@ -661,6 +677,7 @@ pub fn marked_files(
         found.sample.sort();
         found.sample.truncate(MARKED_SAMPLE);
     }
+    found.submodules = submodules;
     Ok(found)
 }
 
@@ -1105,14 +1122,6 @@ pub fn status_entry_count(root: &Path, limits: &Limits) -> Result<usize, Evidenc
     );
     let out = run(root, &args, limits, &cancel, now)?;
     Ok(out.lines().filter(|l| !l.trim().is_empty()).count())
-}
-
-/// Whether HEAD at `root` records any submodule. `-d` leaves files out, so the listing stays small on a
-/// large tree.
-pub fn commits_submodules(root: &Path, limits: &Limits) -> Result<bool, EvidenceError> {
-    let args = ["ls-tree", "-r", "-d", "-z", "HEAD"].map(String::from);
-    let out = run(root, &args, limits, &AtomicBool::new(false), Instant::now())?;
-    Ok(out.split('\0').any(|entry| entry.starts_with("160000 ")))
 }
 
 /// `merge-base(HEAD, @{upstream})` for the repository at `root`, or `None` when HEAD or its upstream

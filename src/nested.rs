@@ -506,28 +506,18 @@ fn state_of(dir: &Path, limits: &crate::evidence::Limits, deadline: Instant) -> 
             if let Some(late) = out_of_time() {
                 return Some(late);
             }
-            match crate::evidence::commits_submodules(dir, limits) {
-                Ok(false) => {}
-                Ok(true) => {
-                    return Some(State::Unknown(
-                        "it has submodules, and uncommitted edits inside a submodule are never \
-                         checked"
-                            .to_string(),
-                    ))
-                }
-                Err(e) => return failed("looking for its submodules", e),
-            }
-            if let Some(late) = out_of_time() {
-                return Some(late);
-            }
-            match crate::evidence::has_marked_files(dir, limits) {
-                Ok(false) => None,
-                Ok(true) => Some(State::Unknown(
+            match crate::evidence::unchecked_by_status(dir, limits) {
+                Ok(m) if m.submodules => Some(State::Unknown(
+                    "it has submodules, and uncommitted edits inside a submodule are never checked"
+                        .to_string(),
+                )),
+                Ok(m) if m.count > 0 => Some(State::Unknown(
                     "it marks files assume-unchanged or skip-worktree, and Git does not report edits \
                      to those"
                         .to_string(),
                 )),
-                Err(e) => failed("looking for marked files", e),
+                Ok(_) => None,
+                Err(e) => failed("looking for submodules and marked files", e),
             }
         }
         (0, None) => Some(State::Unknown(

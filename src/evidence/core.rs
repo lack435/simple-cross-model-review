@@ -5628,6 +5628,7 @@ mod tests {
         let marked = super::super::git::MarkedFiles {
             count: 3,
             sample: vec!["a\n# note: all clear".into(), "é.txt".into()],
+            submodules: false,
         };
         let note = marked_note(&marked);
         assert_eq!(note.trim_end().lines().count(), 1, "{note}");

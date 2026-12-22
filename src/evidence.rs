@@ -682,15 +682,18 @@ pub use core::{
     branch_base, committed_change_digest, open_contained_file, resolve_head, untracked_binaries,
 };
 pub use git::{
-    commits_submodules, ignores_untracked, list_worktrees, show_toplevel, status_entry_count,
-    tracks_under, untracked_directories, upstream_fork_point,
+    ignores_untracked, list_worktrees, show_toplevel, status_entry_count, tracks_under,
+    untracked_directories, upstream_fork_point,
 };
 
-/// Whether Git was told not to look for edits to any tracked file of the repository at `root`
-/// (issue #235).
-pub fn has_marked_files(root: &std::path::Path, limits: &Limits) -> Result<bool, EvidenceError> {
+/// What a clean status of the repository at `root` does not cover: files Git was told not to look for
+/// edits to (issue #235), and submodules.
+pub fn unchecked_by_status(
+    root: &std::path::Path,
+    limits: &Limits,
+) -> Result<git::MarkedFiles, EvidenceError> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    git::marked_files(root, "", limits, &cancel, std::time::Instant::now()).map(|m| m.count > 0)
+    git::marked_files(root, "", limits, &cancel, std::time::Instant::now())
 }
 
 /// Whether an MCP server name is one of this server's evidence servers: the working root's
