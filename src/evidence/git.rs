@@ -234,32 +234,122 @@ pub fn diff(
     run(root, &args, limits, cancel, received_at)
 }
 
-/// The untracked, non-ignored files in the working tree (`git ls-files --others
-/// --exclude-standard`), NUL-separated so a newline in a path cannot split an entry. `complete` is
-/// false when the list hit `max_files`. These are what `git diff` never shows and the handler
-/// composes into the working-tree diff (f2).
+/// Whether the tracked files alone already rule out a complete [`reviewable_paths`]: there are more
+/// than `max_files` of them, or their listing does not fit the runner's output cap (issue #230).
+///
+/// The drift stamp needs a complete enumeration, so on such a tree it can skip the untracked scan,
+/// which is the slow half. Any other outcome, errors included, is `false`: the caller then runs the
+/// full enumeration, which classifies failures itself.
+pub fn tracked_files_exceed_budget(
+    root: &Path,
+    limits: &Limits,
+    cancel: &AtomicBool,
+    received_at: Instant,
+) -> bool {
+    let args = ["ls-files", "-z", "--cached"];
+    match run_classified(root, &args, limits, cancel, received_at) {
+        // A set, because an unmerged path is listed once per stage.
+        Ok(text) => {
+            let paths: BTreeSet<&str> = text.split('\0').filter(|p| !p.is_empty()).collect();
+            paths.len() > limits.max_files as usize
+        }
+        Err(GitFailure::Failed(e)) => e.code == "limit_exceeded",
+        Err(_) => false,
+    }
+}
+
+/// The untracked, non-ignored files in the working tree, NUL-separated so a newline in a path cannot
+/// split an entry. `complete` is false when the list hit `max_files`. These are what `git diff` never
+/// shows and the handler composes into the working-tree diff (f2).
+///
+/// Read from `git status` where that is equivalent ([`untracked_by_status`]), else from `git ls-files
+/// --others --exclude-standard`, which gains nothing from `core.fscache` and took most of a full
+/// diff's budget on a 224k-file tree (issue #230).
 pub fn untracked_paths(
     root: &Path,
     limits: &Limits,
     cancel: &AtomicBool,
     received_at: Instant,
 ) -> Result<(Vec<String>, bool), EvidenceError> {
-    let args = vec![
-        "ls-files".to_string(),
-        "-z".to_string(),
-        "--others".to_string(),
-        "--exclude-standard".to_string(),
-    ];
-    let out = run(root, &args, limits, cancel, received_at)?;
-    let mut paths: Vec<String> = out
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
+    let mut paths = match untracked_by_status(root, limits, cancel, received_at) {
+        Ok(Some(paths)) => paths,
+        Err(stopped @ (GitFailure::OutOfTime(_) | GitFailure::Cancelled(_))) => {
+            return Err(stopped.into_evidence())
+        }
+        Ok(None) | Err(_) => untracked_by_ls_files(root, limits, cancel, received_at)?,
+    };
     let max = limits.max_files as usize;
     let complete = paths.len() <= max;
     paths.truncate(max);
     Ok((paths, complete))
+}
+
+fn untracked_by_ls_files(
+    root: &Path,
+    limits: &Limits,
+    cancel: &AtomicBool,
+    received_at: Instant,
+) -> Result<Vec<String>, EvidenceError> {
+    let args = ["ls-files", "-z", "--others", "--exclude-standard"].map(String::from);
+    let out = run(root, &args, limits, cancel, received_at)?;
+    Ok(out
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// The same list from `git status`, whose directory walk does use `core.fscache`. `None` when it
+/// would not be equivalent, and the caller falls back:
+///
+/// - `root` is not the top of its working tree. `status` reports the whole repository, with paths
+///   relative to the top.
+/// - A filter driver cannot be disabled. Unlike `ls-files`, `status` compares changed files' content
+///   and so runs `clean` filters; they are disabled exactly as for a diff ([`staging_overrides`]).
+///
+/// The untracked cache is turned off so that nothing remembered from an earlier scan can hide a new
+/// file. Submodules are ignored because only their own state, never an entry here, depends on them.
+fn untracked_by_status(
+    root: &Path,
+    limits: &Limits,
+    cancel: &AtomicBool,
+    received_at: Instant,
+) -> Result<Option<Vec<String>>, GitFailure> {
+    let prefix_args = ["rev-parse", "--show-prefix"];
+    let prefix = run_classified(root, &prefix_args, limits, cancel, received_at)?;
+    if !prefix.trim_end_matches(['\r', '\n']).is_empty() {
+        return Ok(None);
+    }
+    // Any single endpoint other than `--cached` means "reads the working tree" there.
+    let worktree = ["HEAD"];
+    let staging = Staging::default();
+    let Ok(mut args) = staging_overrides(root, &worktree, staging, limits, cancel, received_at)
+    else {
+        return Ok(None);
+    };
+    args.extend(
+        [
+            "-c",
+            "core.untrackedCache=false",
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ]
+        .map(String::from),
+    );
+    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_classified(root, &borrowed, limits, cancel, received_at)?;
+    // `XY path\0` per entry. `--no-renames` keeps it to one path each, so no field without a status
+    // can be mistaken for an entry.
+    Ok(Some(
+        out.split('\0')
+            .filter_map(|entry| entry.strip_prefix("?? "))
+            .map(str::to_string)
+            .collect(),
+    ))
 }
 
 /// One binary file in a diff (issue #174): its status letter (`A`, `M`, `D`, `R`, ...), the old path
@@ -1005,11 +1095,17 @@ fn run_classified(
     if budget.is_zero() {
         return Err(GitFailure::OutOfTime(EvidenceError::new(
             "deadline_exceeded",
-            "not enough of the evidence request budget remained to run a Git command and still              answer inside the client's per-call ceiling",
+            format!(
+                "`{}` was not started: the evidence request had already used {:.1}s, counting time \
+                 queued behind earlier calls, and had none left for Git",
+                describe(args),
+                received_at.elapsed().as_secs_f32()
+            ),
         )));
     }
     // A spawn or observe failure arrives as an `io::Error` with no exit code, no `timed_out` and
     // no `cancelled` to read, so it is classified here rather than inferred downstream.
+    let started = Instant::now();
     let output = crate::reviewer::run(command, "", budget, cancel).map_err(|e| {
         GitFailure::Failed(EvidenceError::new(
             "provider_failed",
@@ -1025,7 +1121,14 @@ fn run_classified(
     if output.timed_out {
         return Err(GitFailure::OutOfTime(EvidenceError::new(
             "deadline_exceeded",
-            "the Git command exceeded the evidence request budget",
+            format!(
+                "`{}` was stopped after {:.1}s; it had {:.1}s, what the evidence request had left \
+                 for Git after {:.1}s on earlier steps and queueing",
+                describe(args),
+                started.elapsed().as_secs_f32(),
+                budget.as_secs_f32(),
+                started.duration_since(received_at).as_secs_f32()
+            ),
         )));
     }
     if !output.success {
@@ -1041,6 +1144,25 @@ fn run_classified(
         )));
     }
     Ok(output.stdout)
+}
+
+/// A Git command for an error message: the subcommand and its long flags. `-c` overrides, flag
+/// values, object ids and paths are left out.
+fn describe(args: &[&str]) -> String {
+    let mut words = vec!["git"];
+    let mut rest = args.iter().copied();
+    while let Some(arg) = rest.next() {
+        match arg {
+            "-c" => {
+                rest.next();
+            }
+            "--" => break,
+            _ if words.len() == 1 => words.push(arg),
+            _ if arg.starts_with("--") => words.push(arg.split('=').next().unwrap_or(arg)),
+            _ => {}
+        }
+    }
+    words.join(" ")
 }
 
 /// The fixed arguments every isolated git child starts with.
@@ -1950,6 +2072,192 @@ mod tests {
             !paths.iter().any(|p| p.starts_with("vendored/")),
             "the ignored tree is what issue #86 is about: {paths:?}"
         );
+    }
+
+    /// Issue #230: the `git status` scan must list exactly what `ls-files --others` does, in the same
+    /// order. A missed untracked file would be a change the reviewer never sees.
+    #[test]
+    fn the_status_scan_lists_exactly_what_ls_files_does_issue_230() {
+        let Some(dir) = repo("evidence-status-scan") else {
+            return;
+        };
+        let write = |path: &str, text: &str| {
+            let file = dir.as_path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        let sub = dir.as_path().join("sub-origin");
+        let root = dir.as_path().join("super");
+        for (path, text) in [
+            ("sub-origin/s.txt", "s"),
+            ("super/.gitignore", "*.log\nign/\n/bin/*\n!/bin/keep/\n"),
+            ("super/a/.gitignore", "*.tmp\n!yes.tmp\n"),
+            ("super/changed.txt", "one\n"),
+            ("super/renamed.txt", "a file long enough to be a rename\n"),
+            ("super/unstaged.txt", "u"),
+            ("super/a/tracked.txt", "t"),
+        ] {
+            write(path, text);
+        }
+        for repository in [&sub, &root] {
+            assert!(git(repository, &["init", "-q"]));
+            assert!(git(repository, &["add", "."]));
+            assert!(git(repository, &["commit", "-qm", "base"]));
+        }
+        assert!(git(
+            &root,
+            &["submodule", "add", "-q", "../sub-origin", "mod"]
+        ));
+        for path in [
+            "new.txt",
+            "sp ace/ f .txt",
+            "-dash",
+            "--others",
+            "R  a.txt",
+            "M  changed.txt",
+            "u\u{e9}\u{65e5}/\u{1f600}.txt",
+            "q'uote;&%$#@!~.txt",
+            "x.log",
+            "ign/i.txt",
+            "bin/no.txt",
+            "bin/keep/yes.txt",
+            "a/no.tmp",
+            "a/yes.tmp",
+            "a/deep/er/n.txt",
+            "mod/inside.txt",
+            "nested/n.txt",
+            "d1/d2/nested/n.txt",
+            "d1/side.txt",
+        ] {
+            write(&format!("super/{path}"), "x");
+        }
+        write("super/changed.txt", "two\n");
+        assert!(git(&root, &["mv", "renamed.txt", "moved.txt"]));
+        assert!(git(&root, &["rm", "-q", "--cached", "unstaged.txt"]));
+        for nested in ["nested", "d1/d2/nested"] {
+            assert!(git(&root.join(nested), &["init", "-q"]));
+        }
+
+        let limits = Limits::default();
+        let cancel = AtomicBool::new(false);
+        let by_status = untracked_by_status(&root, &limits, &cancel, Instant::now())
+            .unwrap()
+            .expect("the top of a working tree is scanned with status");
+        let by_ls_files = untracked_by_ls_files(&root, &limits, &cancel, Instant::now()).unwrap();
+        assert_eq!(by_status, by_ls_files);
+        for path in ["unstaged.txt", "R  a.txt", "--others", "nested/"] {
+            assert!(by_status.iter().any(|p| p == path), "{path}: {by_status:?}");
+        }
+    }
+
+    /// `git status` reports a whole repository from its top, so a root below that keeps `ls-files`.
+    #[test]
+    fn a_root_below_the_repository_top_lists_its_own_untracked_files() {
+        let Some(dir) = repo("evidence-untracked-subdir") else {
+            return;
+        };
+        let root = dir.as_path().join("below");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("mine.txt"), "x").unwrap();
+        std::fs::write(dir.as_path().join("outside.txt"), "x").unwrap();
+        let cancel = AtomicBool::new(false);
+        let (paths, complete) =
+            untracked_paths(&root, &Limits::default(), &cancel, Instant::now()).unwrap();
+        assert_eq!(paths, ["mine.txt"]);
+        assert!(complete);
+    }
+
+    /// `git status` reads changed files through their filters, which `ls-files` never did. Neither a
+    /// driver that can be disabled nor one that cannot (its name holds a `=`) may run.
+    #[test]
+    fn the_untracked_scan_runs_no_configured_filter_program() {
+        for driver in ["secret", "evil=driver"] {
+            let Some(dir) = repo("evidence-untracked-filter") else {
+                return;
+            };
+            let root = dir.as_path();
+            std::fs::write(root.join("a.sec"), "base\n").unwrap();
+            assert!(git(root, &["add", "."]));
+            assert!(git(root, &["commit", "-qm", "base"]));
+            let attributes = format!("*.sec filter={driver}\n");
+            std::fs::write(root.join(".gitattributes"), attributes).unwrap();
+            let key = format!("filter.{driver}.clean");
+            assert!(git(root, &["config", &key, "touch clean.marker"]));
+            // The same length as the committed text, so only its content can tell them apart.
+            std::fs::write(root.join("a.sec"), "diff\n").unwrap();
+            let cancel = AtomicBool::new(false);
+            let (paths, _) =
+                untracked_paths(root, &Limits::default(), &cancel, Instant::now()).unwrap();
+            assert_eq!(paths, [".gitattributes"], "{driver}");
+            assert!(!root.join("clean.marker").exists(), "{driver}");
+            // The fixture is live: plain Git does run that driver.
+            let _ = git(root, &["status"]);
+            assert!(root.join("clean.marker").exists(), "{driver}");
+        }
+    }
+
+    #[test]
+    fn a_git_command_out_of_time_is_named_with_the_time_it_took() {
+        let Some(dir) = repo("evidence-timeout-message") else {
+            return;
+        };
+        let cancel = AtomicBool::new(false);
+        let args = [
+            "-c",
+            "core.autocrlf=true",
+            "diff",
+            "--numstat",
+            "--find-renames=50%",
+            "0123456789012345678901234567890123456789",
+            "--",
+            "--a-path",
+        ];
+        let message = |limits: &Limits, received_at| {
+            let failure = run_classified(dir.as_path(), &args, limits, &cancel, received_at);
+            let error = failure.unwrap_err().into_evidence();
+            assert_eq!(error.code, "deadline_exceeded");
+            error.message
+        };
+        let hurried = Limits {
+            operation_timeout_ms: 1,
+            ..Limits::default()
+        };
+        let stopped = message(&hurried, Instant::now());
+        assert!(
+            stopped.starts_with("`git diff --numstat --find-renames` was stopped after "),
+            "{stopped}"
+        );
+        let long_ago = Instant::now() - Duration::from_secs(60);
+        let refused = message(&Limits::default(), long_ago);
+        assert!(
+            refused.starts_with("`git diff --numstat --find-renames` was not started: "),
+            "{refused}"
+        );
+        assert!(refused.contains("60."), "{refused}");
+    }
+
+    /// Only the tracked files count, once each, and the answer never claims a tree that would fit.
+    #[test]
+    fn tracked_files_over_the_budget_are_found_without_the_untracked_scan() {
+        let Some(dir) = repo("evidence-tracked-budget") else {
+            return;
+        };
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.as_path().join(name), name).unwrap();
+        }
+        assert!(git(dir.as_path(), &["add", "."]));
+        std::fs::write(dir.as_path().join("untracked.txt"), "x").unwrap();
+        let cancel = AtomicBool::new(false);
+        for (max_files, over) in [(1, true), (2, false)] {
+            let limits = Limits {
+                max_files,
+                ..Limits::default()
+            };
+            assert_eq!(
+                tracked_files_exceed_budget(dir.as_path(), &limits, &cancel, Instant::now()),
+                over
+            );
+        }
     }
 
     // `$GIT_DIR/info/exclude` is one of the standard sources `--exclude-standard` reads, and it
