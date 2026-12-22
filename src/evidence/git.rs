@@ -2197,21 +2197,29 @@ mod tests {
     }
 
     #[test]
-    fn a_git_command_out_of_time_is_named_with_the_time_it_took() {
-        let Some(dir) = repo("evidence-timeout-message") else {
-            return;
-        };
-        let cancel = AtomicBool::new(false);
+    fn an_error_names_a_git_command_without_its_overrides_values_or_paths() {
         let args = [
             "-c",
             "core.autocrlf=true",
             "diff",
             "--numstat",
+            "-z",
             "--find-renames=50%",
             "0123456789012345678901234567890123456789",
             "--",
             "--a-path",
         ];
+        assert_eq!(describe(&args), "git diff --numstat --find-renames");
+    }
+
+    #[test]
+    fn a_git_command_out_of_time_is_named_with_the_time_it_took() {
+        let Some(dir) = repo("evidence-timeout-message") else {
+            return;
+        };
+        let cancel = AtomicBool::new(false);
+        // A command certain to be running still when its time is up.
+        let args = ["-c", "alias.linger=!sleep 30", "linger"];
         let message = |limits: &Limits, received_at| {
             let failure = run_classified(dir.as_path(), &args, limits, &cancel, received_at);
             let error = failure.unwrap_err().into_evidence();
@@ -2219,21 +2227,22 @@ mod tests {
             error.message
         };
         let hurried = Limits {
-            operation_timeout_ms: 1,
+            operation_timeout_ms: 300,
             ..Limits::default()
         };
         let stopped = message(&hurried, Instant::now());
         assert!(
-            stopped.starts_with("`git diff --numstat --find-renames` was stopped after "),
+            stopped.starts_with("`git linger` was stopped after "),
             "{stopped}"
         );
+        assert!(stopped.contains("it had 0.3s"), "{stopped}");
         let long_ago = Instant::now() - Duration::from_secs(60);
         let refused = message(&Limits::default(), long_ago);
         assert!(
-            refused.starts_with("`git diff --numstat --find-renames` was not started: "),
+            refused.starts_with("`git linger` was not started: "),
             "{refused}"
         );
-        assert!(refused.contains("60."), "{refused}");
+        assert!(refused.contains("used 60."), "{refused}");
     }
 
     /// Only the tracked files count, once each, and the answer never claims a tree that would fit.
