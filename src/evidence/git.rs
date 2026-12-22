@@ -584,14 +584,14 @@ fn cat_blob(
     stream(root, &["cat-file", "blob", id], max, deadline, cancel, sink)
 }
 
-/// How many marked paths [`marked_files`] names.
+/// The most marked paths [`marked_files`] names.
 const MARKED_SAMPLE: usize = 10;
 
 /// Tracked files whose edits Git does not look for (issue #235).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct MarkedFiles {
     pub count: usize,
-    /// The first [`MARKED_SAMPLE`] of them.
+    /// Up to [`MARKED_SAMPLE`] of them, as examples.
     pub sample: Vec<String>,
 }
 
