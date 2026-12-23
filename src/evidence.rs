@@ -682,9 +682,19 @@ pub use core::{
     branch_base, committed_change_digest, open_contained_file, resolve_head, untracked_binaries,
 };
 pub use git::{
-    commits_submodules, ignores_untracked, list_worktrees, show_toplevel, status_entry_count,
-    tracks_under, untracked_directories, upstream_fork_point,
+    ignores_untracked, list_worktrees, show_toplevel, status_entry_count, tracks_under,
+    untracked_directories, upstream_fork_point,
 };
+
+/// What a clean status of the repository at `root` does not cover: files Git was told not to look for
+/// edits to (issue #235), and submodules.
+pub fn unchecked_by_status(
+    root: &std::path::Path,
+    limits: &Limits,
+) -> Result<git::MarkedFiles, EvidenceError> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    git::marked_files(root, "", limits, &cancel, std::time::Instant::now())
+}
 
 /// Whether an MCP server name is one of this server's evidence servers: the working root's
 /// ([`SERVER_NAME`]) or a companion repository's (`<SERVER_NAME>_<name>`, issue #167). Only servers
@@ -1398,7 +1408,7 @@ pub fn tool_definitions() -> Vec<Value> {
              'worktree', the live working tree including untracked files). Each is a full Git \
              object id or one of the sentinels 'worktree', 'index', 'head', 'branch-base'. To \
              review the whole change, diff 'branch-base'..'worktree'; narrow with 'path' for focus. \
-             A submodule is shown only by the commit it points to, never its uncommitted edits. \
+             A submodule is shown only by the commit it points to, never its uncommitted edits. Edits to files marked assume-unchanged or skip-worktree are not shown; a note names those files. \
              Perforce: exploratory only, since the change under review is repository_change; \
              'path' and a 'base' changelist number are required, and 'head' is a changelist number \
              or 'worktree' (the default, this workspace's files). A submitted changelist is that \

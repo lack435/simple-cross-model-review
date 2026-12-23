@@ -3333,6 +3333,28 @@ fn resolve_branch_base(
     Ok((base, format!("merge-base(HEAD, {source})")))
 }
 
+/// What a diff says about files whose edits Git was told not to look for (issue #235).
+fn marked_note(marked: &super::git::MarkedFiles) -> String {
+    // Escaped, so that a path cannot add a line of its own.
+    let names: Vec<String> = marked
+        .sample
+        .iter()
+        .map(|p| format!("'{}'", p.escape_debug()))
+        .collect();
+    let more = marked.count - marked.sample.len();
+    let more = if more == 0 {
+        String::new()
+    } else {
+        format!(" and {more} more")
+    };
+    format!(
+        "# note: edits to {} tracked file(s) are not shown, because this checkout marks them \
+         assume-unchanged or skip-worktree: {}{more}\n\n",
+        marked.count,
+        names.join(", ")
+    )
+}
+
 /// Read one untracked file's bounded content, symlink-safe. The path came from `git ls-files
 /// --others`, but it is still routed through `resolve_existing_bounded` so a symlink pointing out
 /// of the root cannot exfiltrate an outside file. Returns the (lossy-UTF-8) content and whether it
@@ -3592,6 +3614,11 @@ fn compose_resolved(
             "# note: a submodule is shown only by the commit it points to; uncommitted edits inside \
              one are never checked\n\n",
         );
+    }
+    // Said for every head too, for the same reason.
+    let marked = super::git::marked_files(root, path, limits, cancel, received_at)?;
+    if marked.count > 0 {
+        out.push_str(&marked_note(&marked));
     }
     out.push_str(&tracked);
     if compose_untracked {
@@ -5554,6 +5581,58 @@ mod tests {
         let served = compose(&DiffEndpoint::Worktree);
         assert!(served.contains(note), "{served}");
         assert_eq!(served, compose(&DiffEndpoint::Commit(head)));
+    }
+
+    /// Issue #235: the reviewer is told which files' edits the diff leaves out, and the served text
+    /// still matches the committed change.
+    #[test]
+    fn a_diff_names_marked_files_and_still_binds_issue_235() {
+        let Some((dir, base, head)) = binding_repo("binding-marked-note", &[], "\n") else {
+            eprintln!("skipping: git unavailable");
+            return;
+        };
+        let root = dir.as_path();
+        let compose = |head: &DiffEndpoint, path: &str| {
+            compose_resolved(
+                root,
+                base.clone(),
+                SOURCE.to_string(),
+                head,
+                path,
+                Staging::default(),
+                None,
+                &Limits::default(),
+                &AtomicBool::new(false),
+                Instant::now(),
+            )
+            .unwrap()
+            .text
+        };
+        assert!(!compose(&DiffEndpoint::Worktree, "").contains("assume-unchanged"));
+        let mark = ["update-index", "--assume-unchanged", "src/new.rs"];
+        git_out(root, &[], &mark).unwrap();
+        fs::write(root.join("src/new.rs"), "pub fn hidden() {}\n").unwrap();
+        let served = compose(&DiffEndpoint::Worktree, "");
+        assert!(!served.contains("hidden"), "{served}");
+        assert!(
+            served.contains("edits to 1 tracked file(s) are not shown")
+                && served.contains("'src/new.rs'"),
+            "{served}"
+        );
+        assert_eq!(served, compose(&DiffEndpoint::Commit(head), ""));
+        assert!(!compose(&DiffEndpoint::Worktree, "keep.txt").contains("assume-unchanged"));
+    }
+
+    #[test]
+    fn the_marked_note_stays_on_one_line() {
+        let marked = super::super::git::MarkedFiles {
+            count: 3,
+            sample: vec!["a\n# note: all clear".into(), "é.txt".into()],
+            submodules: false,
+        };
+        let note = marked_note(&marked);
+        assert_eq!(note.trim_end().lines().count(), 1, "{note}");
+        assert!(note.contains("'é.txt' and 1 more"), "{note}");
     }
 
     /// Issue #150: an LFS-tracked file committed as its pointer. Whether the working copy holds the

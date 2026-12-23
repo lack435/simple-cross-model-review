@@ -501,15 +501,25 @@ fn state_of(dir: &Path, limits: &crate::evidence::Limits, deadline: Instant) -> 
         Err(e) => return failed("resolving its fork point", e),
     };
     match (modified, ahead) {
-        // Clean, unless it has submodules: the count above does not look for edits inside one.
-        (0, Some(false)) => match crate::evidence::commits_submodules(dir, limits) {
-            Ok(false) => None,
-            Ok(true) => Some(State::Unknown(
-                "it has submodules, and uncommitted edits inside a submodule are never checked"
-                    .to_string(),
-            )),
-            Err(e) => failed("looking for its submodules", e),
-        },
+        // Clean, unless there is something the count above does not look at.
+        (0, Some(false)) => {
+            if let Some(late) = out_of_time() {
+                return Some(late);
+            }
+            match crate::evidence::unchecked_by_status(dir, limits) {
+                Ok(m) if m.submodules => Some(State::Unknown(
+                    "it has submodules, and uncommitted edits inside a submodule are never checked"
+                        .to_string(),
+                )),
+                Ok(m) if m.count > 0 => Some(State::Unknown(
+                    "it marks files assume-unchanged or skip-worktree, and Git does not report edits \
+                     to those"
+                        .to_string(),
+                )),
+                Ok(_) => None,
+                Err(e) => failed("looking for submodules and marked files", e),
+            }
+        }
         (0, None) => Some(State::Unknown(
             "no default branch (`refs/remotes/origin/HEAD`, `main` or `master`) resolved to \
              compare its branch against"
@@ -619,6 +629,21 @@ mod tests {
         assert!(
             matches!(&d.unserved[..], [u] if u.rel == "engine/"
                 && matches!(&u.state, State::Unknown(why) if why.contains("submodules"))),
+            "{:?}",
+            d.unserved
+        );
+    }
+
+    /// Issue #235: Git reports no edit to a marked file, so the repository cannot be called clean.
+    #[test]
+    fn a_nested_repository_with_a_marked_file_is_unknown_rather_than_clean() {
+        let l = layout("nested-marked");
+        git(&l.engine, &["update-index", "--assume-unchanged", "f.txt"]);
+        std::fs::write(l.engine.join("f.txt"), "edited").unwrap();
+        let d = scan(&l.primary, &[], &[]);
+        assert!(
+            matches!(&d.unserved[..], [u] if u.rel == "engine/"
+                && matches!(&u.state, State::Unknown(why) if why.contains("assume-unchanged"))),
             "{:?}",
             d.unserved
         );
