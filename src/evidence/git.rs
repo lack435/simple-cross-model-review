@@ -824,8 +824,9 @@ fn stream(
         match child.try_wait().map_err(|e| fail(e.to_string()))? {
             Some(status) if status.success() => return Ok(true),
             Some(status) => {
+                let left = deadline.saturating_duration_since(Instant::now());
                 let said = said
-                    .recv_timeout(Duration::from_secs(1))
+                    .recv_timeout(left.min(Duration::from_secs(1)))
                     .unwrap_or_default();
                 return Err(fail(format!(
                     "`{what}` failed ({status}): {}",
