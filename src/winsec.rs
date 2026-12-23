@@ -617,8 +617,9 @@ extern "system" {
 /// Have Windows refuse, from now on, to follow a junction that was not created by an administrator, in
 /// this process and in every process it starts. It cannot be undone. Symlinks are not affected.
 ///
-/// Verified on Windows 11 build 26300 with junctions a standard user made; that an administrator's are
-/// still followed is Microsoft's description of the policy. `false` where Windows does not have it.
+/// Verified on Windows 11 build 26300 with junctions a standard user made. One an administrator made is
+/// still followed, as Microsoft describes and an elevated GitHub runner showed. `false` where Windows does
+/// not have the policy.
 pub fn block_junctions() -> bool {
     const REDIRECTION_TRUST_POLICY: i32 = 16;
     let enforce: Dword = 1;

@@ -5650,6 +5650,21 @@ mod tests {
         assert!(!compose(&DiffEndpoint::Worktree, "keep.txt").contains("assume-unchanged"));
     }
 
+    /// Whether this process runs as an administrator: at the high integrity level or above.
+    fn elevated() -> bool {
+        let system = std::env::var("SystemRoot").unwrap();
+        let out = std::process::Command::new(format!(r"{system}\System32\whoami.exe"))
+            .args(["/groups", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        let groups = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && groups.contains("S-1-16-"),
+            "{groups}"
+        );
+        groups.contains("S-1-16-12288") || groups.contains("S-1-16-16384")
+    }
+
     /// Set for the process [`junctions_are_blocked_for_git_and_reported`] starts.
     const BLOCKED: &str = "CROSS_REVIEW_TEST_BLOCK_JUNCTIONS";
 
@@ -5674,8 +5689,8 @@ mod tests {
     /// outside the checkout. It is refused, but only where such a file is part of it.
     #[test]
     fn a_diff_never_shows_files_behind_a_junction() {
-        let blocked = std::env::var_os(BLOCKED).is_some();
-        if blocked && !crate::winsec::block_junctions() {
+        let policy = std::env::var_os(BLOCKED).is_some();
+        if policy && !crate::winsec::block_junctions() {
             eprintln!("skipping: junctions cannot be blocked here");
             return;
         }
@@ -5707,6 +5722,10 @@ mod tests {
 
         // An untracked one is named, and nothing behind it is.
         assert!(junction(&root.join("loose"), outside.as_path()));
+        // Windows still follows a junction an administrator made, as this test does on GitHub's runners.
+        // For anyone else the policy has to hold.
+        let blocked = policy && crate::winsec::is_blocked_junction(&root.join("loose"));
+        assert_eq!(blocked, policy && !elevated());
         for path in ["", "loose", "loose/private-name.txt"] {
             let (text, complete) = compose(&DiffEndpoint::Worktree, path).unwrap();
             assert!(
