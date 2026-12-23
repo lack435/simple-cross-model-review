@@ -3596,9 +3596,6 @@ fn compose_resolved(
     }
     let spec_refs: Vec<&str> = spec.iter().map(String::as_str).collect();
     let tracked = super::git::diff(root, &spec_refs, path, staging, limits, cancel, received_at)?;
-    // Also refuses the diff just made if a changed file was read through a junction.
-    let (files, insertions, deletions) =
-        super::git::numstat(root, &spec_refs, path, staging, limits, cancel, received_at)?;
 
     let mut complete = true;
     let mut untracked_files = 0usize;
@@ -3621,7 +3618,7 @@ fn compose_resolved(
     if marked.count > 0 {
         out.push_str(&marked_note(&marked));
     }
-    out.push_str(&tracked);
+    out.push_str(&tracked.text);
     if compose_untracked {
         let (paths, listing_complete) =
             super::git::untracked_paths(root, limits, cancel, received_at)?;
@@ -3753,9 +3750,9 @@ fn compose_resolved(
         base_token,
         base_source,
         complete,
-        files,
-        insertions,
-        deletions,
+        files: tracked.files,
+        insertions: tracked.insertions,
+        deletions: tracked.deletions,
         untracked_files,
     })
 }
