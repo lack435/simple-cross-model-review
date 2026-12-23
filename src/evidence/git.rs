@@ -302,7 +302,7 @@ fn untracked_by_ls_files(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    paths.extend(blocked_directories(root, &out.stderr, limits)?);
+    paths.extend(blocked_directories(root, &out, limits)?);
     Ok(paths)
 }
 
@@ -310,10 +310,17 @@ fn untracked_by_ls_files(
 /// leaves such a directory out of its listing and says so only in a warning on stderr.
 fn blocked_directories(
     root: &Path,
-    stderr: &str,
+    output: &crate::reviewer::RunOutcome,
     limits: &Limits,
 ) -> Result<Vec<String>, EvidenceError> {
-    let named: Vec<&str> = stderr
+    if output.stderr_truncated {
+        return Err(EvidenceError::new(
+            "limit_exceeded",
+            "git gave too many warnings to tell which directories it left out",
+        ));
+    }
+    let named: Vec<&str> = output
+        .stderr
         .lines()
         .filter_map(|line| line.strip_prefix("warning: could not open directory '"))
         .filter_map(|rest| rest.rsplit_once("': "))
@@ -390,7 +397,7 @@ fn untracked_by_status(
     );
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = run_output(root, &borrowed, limits, cancel, received_at)?;
-    let Ok(blocked) = blocked_directories(root, &out.stderr, limits) else {
+    let Ok(blocked) = blocked_directories(root, &out, limits) else {
         return Ok(None);
     };
     // `XY path\0` per entry. `--no-renames` keeps it to one path each, so no field without a status

@@ -3640,11 +3640,16 @@ fn compose_resolved(
             paths
         } else {
             // Match at that path or under it, on a path-component boundary so `src/foo` does not also
-            // pull in `src/foobar` (f6).
+            // pull in `src/foobar` (f6). A directory listed as itself (`dir/`) also answers for what is
+            // inside it.
             let prefix = format!("{norm}/");
             paths
                 .into_iter()
-                .filter(|p| *p == norm || p.starts_with(&prefix))
+                .filter(|p| {
+                    *p == norm
+                        || p.starts_with(&prefix)
+                        || (p.ends_with('/') && norm.starts_with(p.as_str()))
+                })
                 .collect()
         };
         complete = listing_complete;
@@ -5702,16 +5707,18 @@ mod tests {
 
         // An untracked one is named, and nothing behind it is.
         assert!(junction(&root.join("loose"), outside.as_path()));
-        let (text, complete) = compose(&DiffEndpoint::Worktree, "").unwrap();
-        assert!(
-            text.contains("=== loose (a junction or symlink, not followed) ==="),
-            "{text}"
-        );
-        assert!(
-            !text.contains("OUTSIDE") && !text.contains("private-name"),
-            "{text}"
-        );
-        assert!(!complete);
+        for path in ["", "loose", "loose/private-name.txt"] {
+            let (text, complete) = compose(&DiffEndpoint::Worktree, path).unwrap();
+            assert!(
+                text.contains("=== loose (a junction or symlink, not followed) ==="),
+                "{path}: {text}"
+            );
+            assert!(
+                !text.contains("OUTSIDE") && !text.contains("private-name"),
+                "{text}"
+            );
+            assert!(!complete);
+        }
         fs::remove_dir(root.join("loose")).unwrap();
         // Also when the review's root is below the repository's top.
         assert!(junction(&root.join("src").join("loose"), outside.as_path()));
