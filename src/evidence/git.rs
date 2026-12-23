@@ -481,6 +481,12 @@ pub fn object_size(
         .map_err(|_| EvidenceError::new("provider_failed", "cat-file -s gave no size"))
 }
 
+/// Put a started `child` in `job`. One that has already exited cannot be assigned and needs no
+/// containing; its output is still in the pipe.
+fn contained(job: &crate::winjob::JobObject, child: &mut std::process::Child) -> bool {
+    job.assign(child) || matches!(child.try_wait(), Ok(Some(_)))
+}
+
 /// Stream a Git command's raw output into `sink` (binary-safe and of any length; the text runner is
 /// neither), with the same isolated configuration as every other command. Bounded like the runner
 /// (#180 review f3): git runs in a kill-on-close job object, and passing `deadline`, a cancel, more
@@ -519,7 +525,7 @@ fn stream(
         .creation_flags(crate::hook::CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| fail(e.to_string()))?;
-    if !job.assign(&child) {
+    if !contained(&job, &mut child) {
         let _ = child.kill();
         return Err(fail("could not contain git in a job object".into()));
     }
@@ -2697,6 +2703,23 @@ mod tests {
         // The fixture is live: plain Git does rewrite it.
         assert!(git(root, &["diff", "HEAD"]));
         assert!(index() != before);
+    }
+
+    /// Git can finish before it is assigned to the job, which then fails; its result still counts.
+    #[test]
+    fn a_child_that_already_exited_counts_as_contained() {
+        let Some(bin) = crate::reviewer::on_path("git") else {
+            return;
+        };
+        let job = crate::winjob::JobObject::new().unwrap();
+        let mut child = Command::new(bin)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        assert!(!job.assign(&child), "the premise: Windows refuses this");
+        assert!(contained(&job, &mut child));
     }
 
     /// Issue #235: edits to a marked file are missing from a diff, so the marks themselves are reported.
