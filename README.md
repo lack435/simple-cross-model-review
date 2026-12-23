@@ -241,7 +241,10 @@ compared like any other, unless the repository sets `sparse.expectFilesOutsideOf
 them all named; that needs Git 2.36 or newer. Git also follows a directory
 junction that has taken a tracked directory's place, which would show the reviewer files from outside
 the checkout: a diff in which a changed file is reached that way is refused with `link_forbidden`, and
-an untracked junction is named but not followed. Not refreshing the index means files whose timestamps
+an untracked junction is named but not followed. Where Windows can do it (verified on
+Windows 11), the evidence server also has Windows refuse to follow a junction that no administrator
+created, for itself and every Git it starts, so one swapped in during a diff is not followed either.
+That part is off if Git or `cross-review.exe` is itself installed behind such a junction, as Scoop does. Not refreshing the index means files whose timestamps
 changed but whose content did not are compared again on every diff (about 2 s for 10,000 files); if
 diffs are slow after a copy or a restore, run `git status` once in the checkout. Because system config is disabled, the
 server sets one value back itself: Git for Windows' read-side `core.fscache=true` (issue #226), which keeps large working trees

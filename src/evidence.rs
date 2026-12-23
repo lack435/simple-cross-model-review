@@ -682,8 +682,8 @@ pub use core::{
     branch_base, committed_change_digest, open_contained_file, resolve_head, untracked_binaries,
 };
 pub use git::{
-    ignores_untracked, list_worktrees, show_toplevel, status_entry_count, tracks_under,
-    untracked_directories, upstream_fork_point,
+    ignores_untracked, junction_probe, list_worktrees, show_toplevel, status_entry_count,
+    tracks_under, untracked_directories, upstream_fork_point, JUNCTION_PROBE_FLAG,
 };
 
 /// What a clean status of the repository at `root` does not cover: files Git was told not to look for
@@ -889,7 +889,14 @@ pub fn serve_stdio(path: &Path, expected_nonce: &str) -> Result<(), EvidenceErro
     let queue_slots = intake_slots(&bundle.limits);
     let cancel = Arc::new(AtomicBool::new(false));
     let cancellations = Arc::new(RequestCancellations::default());
+    let vcs = bundle.vcs;
     let mut core = core::Core::new_with_cancel(bundle, Arc::clone(&cancel))?;
+    if vcs == VcsKind::Git && !git::confine_to_checkout() {
+        eprintln!(
+            "cross-review: Windows was not asked to block junctions; a diff is still checked for them \
+             after it is made"
+        );
+    }
     // The serve-record side-channel sits beside the bundle, under the same per-turn nonce, so the
     // parent (which created the bundle and knows both) can find and read it after the reviewer exits.
     if let Some(dir) = path.parent() {

@@ -293,12 +293,55 @@ fn untracked_by_ls_files(
     received_at: Instant,
 ) -> Result<Vec<String>, EvidenceError> {
     let args = ["ls-files", "-z", "--others", "--exclude-standard"].map(String::from);
-    let out = run(root, &args, limits, cancel, received_at)?;
-    Ok(out
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out =
+        run_output(root, &args, limits, cancel, received_at).map_err(GitFailure::into_evidence)?;
+    let mut paths: Vec<String> = out
+        .stdout
         .split('\0')
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .collect();
+    paths.extend(blocked_directories(root, &out.stderr, limits)?);
+    Ok(paths)
+}
+
+/// The untracked junctions Git was kept from following ([`confine_to_checkout`]), each as `dir/`. Git
+/// leaves such a directory out of its listing and says so only in a warning on stderr.
+fn blocked_directories(
+    root: &Path,
+    stderr: &str,
+    limits: &Limits,
+) -> Result<Vec<String>, EvidenceError> {
+    let named: Vec<&str> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("warning: could not open directory '"))
+        .filter_map(|rest| rest.rsplit_once("': "))
+        .map(|(dir, _)| dir.trim_end_matches('/'))
+        .collect();
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Named from the top of the working tree, while the listing is relative to `root`.
+    let top = work_tree(root, limits)?;
+    let prefix = canon(root)
+        .zip(canon(&top))
+        .and_then(|(root, top)| Some(root.strip_prefix(top).ok()?.to_path_buf()))
+        .unwrap_or_default();
+    Ok(named
+        .into_iter()
+        .filter(|dir| crate::winsec::is_blocked_junction(&top.join(dir)))
+        .filter_map(|dir| Path::new(dir).strip_prefix(&prefix).ok())
+        .map(|dir| format!("{}/", dir.to_string_lossy().replace('\\', "/")))
         .collect())
+}
+
+/// The top of `root`'s working tree.
+fn work_tree(root: &Path, limits: &Limits) -> Result<PathBuf, EvidenceError> {
+    match pinned(root) {
+        Some(layout) => Ok(layout.work_tree),
+        None => show_toplevel(root, limits),
+    }
 }
 
 /// The same list from `git status`, whose directory walk does use `core.fscache`. `None` when it
@@ -346,13 +389,18 @@ fn untracked_by_status(
         .map(String::from),
     );
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = run_classified(root, &borrowed, limits, cancel, received_at)?;
+    let out = run_output(root, &borrowed, limits, cancel, received_at)?;
+    let Ok(blocked) = blocked_directories(root, &out.stderr, limits) else {
+        return Ok(None);
+    };
     // `XY path\0` per entry. `--no-renames` keeps it to one path each, so no field without a status
     // can be mistaken for an entry.
     Ok(Some(
-        out.split('\0')
+        out.stdout
+            .split('\0')
             .filter_map(|entry| entry.strip_prefix("?? "))
             .map(str::to_string)
+            .chain(blocked)
             .collect(),
     ))
 }
@@ -733,6 +781,38 @@ pub fn write_blob(
     result
 }
 
+/// Runs [`junction_probe`] in this binary.
+pub const JUNCTION_PROBE_FLAG: &str = "--junction-probe";
+
+/// Keep every Git command this process starts from following a junction out of the checkout. Git treats a
+/// junction as a plain directory, and only Windows can stop it at the moment it opens a file: a check
+/// before or after leaves time for one to be swapped in. `false` if that is not in force.
+///
+/// It cannot be undone, and it would keep a Git or a copy of this program that is itself installed behind a
+/// junction from starting (Scoop's `current` is one). So it is tried in a process of its own first, and
+/// left off if that fails. [`numstat`] refuses such a diff either way.
+pub fn confine_to_checkout() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    starts(&exe, JUNCTION_PROBE_FLAG) && crate::winsec::block_junctions()
+}
+
+/// Whether Git and this program, which Git runs as its LFS filter, both start with junctions blocked.
+pub fn junction_probe() -> bool {
+    crate::winsec::block_junctions()
+        && crate::reviewer::on_path("git").is_some_and(|git| starts(&git, "--version"))
+        && std::env::current_exe().is_ok_and(|exe| starts(&exe, "--version"))
+}
+
+/// Whether `exe arg` runs and succeeds.
+fn starts(exe: &Path, arg: &str) -> bool {
+    let mut command = Command::new(exe);
+    command.arg(arg);
+    let never = AtomicBool::new(false);
+    crate::reviewer::run(command, "", Duration::from_secs(10), &never).is_ok_and(|o| o.success)
+}
+
 /// Finds the junction or symlink that a path passes through, looking at each directory once.
 pub struct Links<'a> {
     top: &'a Path,
@@ -790,14 +870,13 @@ const MAX_NUMSTAT_BYTES: u64 = 64 * 1024 * 1024;
 ///
 /// **An error if a file in the diff was read through a link.** Git does not follow a symlink that took a
 /// tracked directory's place, but it does follow a junction, so the diff would hold the contents of files
-/// outside the checkout. Call this after [`diff`] and before using its text. A deleted file is not
-/// checked: only its committed content is shown, and a directory replaced by a symlink is a change like
-/// any other. A submodule's own directory may be a junction, which shows only the commit it is at.
+/// outside the checkout. Call this after [`diff`] and before using its text. Under
+/// [`confine_to_checkout`] Git cannot read them and reports them as deleted, which is refused too, because
+/// it is not true. Any other deleted file may be behind a link: only its committed content is shown, and a
+/// directory replaced by a symlink is a change like any other.
 ///
-/// This covers a junction left in the checkout, not one removed again in the moment between the two
-/// commands. Ruling that out would mean holding every directory of the diff open, which stops the user's
-/// own tools from replacing them; and whoever can time that can already write any content into the
-/// checkout.
+/// Without [`confine_to_checkout`], a junction removed again between the two commands is missed, and a
+/// submodule directory that is a junction shows the commit checked out at its target.
 pub fn numstat(
     root: &Path,
     spec: &[&str],
@@ -846,7 +925,7 @@ pub fn numstat(
     }
 
     let (mut files, mut insertions, mut deletions) = (0usize, 0usize, 0usize);
-    let mut present: Vec<&[u8]> = Vec::new();
+    let mut changed: Vec<(&[u8], bool)> = Vec::new();
     let mut tokens = out.split(|b| *b == 0);
     while let Some(token) = tokens.next() {
         if token.starts_with(b":") {
@@ -855,10 +934,7 @@ pub fn numstat(
             if matches!(status.first(), Some(b'R' | b'C')) {
                 tokens.next();
             }
-            let path = tokens.next().unwrap_or_default();
-            if status != b"D" {
-                present.push(path);
-            }
+            changed.push((tokens.next().unwrap_or_default(), status == b"D"));
             continue;
         }
         // `a\tb\tpath\0`, or for a rename or copy `a\tb\t\0old\0new\0`.
@@ -882,20 +958,22 @@ pub fn numstat(
         insertions += count(added);
         deletions += count(deleted);
     }
-    if reads_worktree(spec) && !present.is_empty() {
-        refuse_links(root, &present, limits)?;
+    if reads_worktree(spec) && !changed.is_empty() {
+        refuse_links(root, &changed, limits)?;
     }
     Ok((files, insertions, deletions))
 }
 
-/// An error if any of `paths`, relative to the top of `root`'s working tree, passes through a link.
-fn refuse_links(root: &Path, paths: &[&[u8]], limits: &Limits) -> Result<(), EvidenceError> {
-    let top = match pinned(root) {
-        Some(layout) => layout.work_tree,
-        None => show_toplevel(root, limits)?,
-    };
+/// An error if any of `changed`, relative to the top of `root`'s working tree, passes through a link. One
+/// that Git reports deleted (`true`) counts only where the link is a junction Git was kept from following.
+fn refuse_links(
+    root: &Path,
+    changed: &[(&[u8], bool)],
+    limits: &Limits,
+) -> Result<(), EvidenceError> {
+    let top = work_tree(root, limits)?;
     let mut links = Links::below(&top);
-    for path in paths {
+    for (path, deleted) in changed {
         let shown = String::from_utf8_lossy(path);
         let unchecked = |why: String| {
             EvidenceError::new(
@@ -907,8 +985,15 @@ fn refuse_links(root: &Path, paths: &[&[u8]], limits: &Limits) -> Result<(), Evi
                 ),
             )
         };
-        let path = std::str::from_utf8(path).map_err(|e| unchecked(e.to_string()))?;
+        let path = match std::str::from_utf8(path) {
+            Ok(path) => path,
+            Err(_) if *deleted => continue,
+            Err(e) => return Err(unchecked(e.to_string())),
+        };
         if let Some(link) = links.above(path).map_err(|e| unchecked(e.to_string()))? {
+            if *deleted && !crate::winsec::is_blocked_junction(&top.join(&link)) {
+                continue;
+            }
             return Err(EvidenceError::new(
                 "link_forbidden",
                 format!(
@@ -1358,6 +1443,17 @@ fn run_classified(
     cancel: &AtomicBool,
     received_at: Instant,
 ) -> Result<String, GitFailure> {
+    run_output(root, args, limits, cancel, received_at).map(|output| output.stdout)
+}
+
+/// [`run_classified`] with the command's warnings kept beside its output.
+fn run_output(
+    root: &Path,
+    args: &[&str],
+    limits: &Limits,
+    cancel: &AtomicBool,
+    received_at: Instant,
+) -> Result<crate::reviewer::RunOutcome, GitFailure> {
     let bin = crate::reviewer::on_path("git").ok_or(GitFailure::NoGit)?;
     let mut command = Command::new(bin);
     command
@@ -1368,7 +1464,9 @@ fn run_classified(
         .env("GIT_CONFIG_GLOBAL", "NUL")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_PAGER", "")
-        .env("PAGER", "");
+        .env("PAGER", "")
+        // Messages in English: `blocked_directories` reads one.
+        .env("LC_ALL", "C");
     isolate_env(&mut command, root);
     // Computed here, immediately before the spawn, so the lookup and setup above are charged to the
     // request rather than to the child.
@@ -1434,7 +1532,7 @@ fn run_classified(
             "git output was truncated, incomplete, or not valid UTF-8",
         )));
     }
-    Ok(output.stdout)
+    Ok(output)
 }
 
 /// Added to a failed command's message in a partial clone, where Git's own words for a missing object

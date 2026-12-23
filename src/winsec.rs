@@ -606,6 +606,37 @@ pub fn reject_reparse_on_ancestors(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// `ERROR_UNTRUSTED_MOUNT_POINT`: the junction was not followed, because of [`block_junctions`].
+const UNTRUSTED_MOUNT_POINT: i32 = 448;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetProcessMitigationPolicy(policy: i32, buffer: *const c_void, length: usize) -> Bool;
+}
+
+/// Have Windows refuse, from now on, to follow a junction that was not created by an administrator, in
+/// this process and in every process it starts. It cannot be undone. Symlinks are not affected.
+///
+/// Verified on Windows 11 build 26300 with junctions a standard user made; that an administrator's are
+/// still followed is Microsoft's description of the policy. `false` where Windows does not have it.
+pub fn block_junctions() -> bool {
+    const REDIRECTION_TRUST_POLICY: i32 = 16;
+    let enforce: Dword = 1;
+    // SAFETY: the policy takes one DWORD of flags, which outlives the call.
+    unsafe {
+        SetProcessMitigationPolicy(
+            REDIRECTION_TRUST_POLICY,
+            (&enforce as *const Dword).cast(),
+            std::mem::size_of::<Dword>(),
+        ) != 0
+    }
+}
+
+/// Whether `dir` is a junction that [`block_junctions`] keeps this process from following.
+pub fn is_blocked_junction(dir: &Path) -> bool {
+    std::fs::metadata(dir).is_err_and(|e| e.raw_os_error() == Some(UNTRUSTED_MOUNT_POINT))
+}
+
 /// The shared `NtCreateFile` handle-relative open, rejecting a reparse point and any name that is not
 /// a single path component. `RootDirectory = parent` with a separator-free leaf can only reach a
 /// direct child of the held directory object, so containment is structural — no ancestor path

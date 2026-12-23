@@ -65,6 +65,11 @@ fn main() {
         std::process::exit(lfs::serve_stdio());
     }
 
+    // The evidence service's trial run before it has Windows block junctions for good.
+    if args.first().map(String::as_str) == Some(evidence::JUNCTION_PROBE_FLAG) {
+        std::process::exit(i32::from(!evidence::junction_probe()));
+    }
+
     if args.first().map(String::as_str) == Some(evidence::SERVER_FLAG) {
         if args.len() != 3 {
             eprintln!(
