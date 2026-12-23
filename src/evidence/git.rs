@@ -793,6 +793,11 @@ const MAX_NUMSTAT_BYTES: u64 = 64 * 1024 * 1024;
 /// outside the checkout. Call this after [`diff`] and before using its text. A deleted file is not
 /// checked: only its committed content is shown, and a directory replaced by a symlink is a change like
 /// any other. A submodule's own directory may be a junction, which shows only the commit it is at.
+///
+/// This covers a junction left in the checkout, not one removed again in the moment between the two
+/// commands. Ruling that out would mean holding every directory of the diff open, which stops the user's
+/// own tools from replacing them; and whoever can time that can already write any content into the
+/// checkout.
 pub fn numstat(
     root: &Path,
     spec: &[&str],
