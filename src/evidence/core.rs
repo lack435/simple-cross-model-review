@@ -3596,6 +3596,7 @@ fn compose_resolved(
     }
     let spec_refs: Vec<&str> = spec.iter().map(String::as_str).collect();
     let tracked = super::git::diff(root, &spec_refs, path, staging, limits, cancel, received_at)?;
+    // Also refuses the diff just made if a changed file was read through a junction.
     let (files, insertions, deletions) =
         super::git::numstat(root, &spec_refs, path, staging, limits, cancel, received_at)?;
 
@@ -3639,17 +3640,43 @@ fn compose_resolved(
             paths
         } else {
             // Match at that path or under it, on a path-component boundary so `src/foo` does not also
-            // pull in `src/foobar` (f6).
+            // pull in `src/foobar` (f6). A directory listed as itself (`dir/`) also answers for what is
+            // inside it.
             let prefix = format!("{norm}/");
             paths
                 .into_iter()
-                .filter(|p| *p == norm || p.starts_with(&prefix))
+                .filter(|p| {
+                    *p == norm
+                        || p.starts_with(&prefix)
+                        || (p.ends_with('/') && norm.starts_with(p.as_str()))
+                })
                 .collect()
         };
         complete = listing_complete;
+        // Name a junction instead of what is behind it: even the names of the files there can be from
+        // outside the checkout. It arrives here as those files, or as `dir/` if Git was kept out.
+        let mut links = super::git::Links::below(root);
+        let mut linked = std::collections::BTreeSet::new();
+        let paths: Vec<String> = paths
+            .into_iter()
+            .filter(|p| match links.above(p) {
+                Ok(Some(link)) => {
+                    linked.insert(link);
+                    false
+                }
+                // Left for the read below to refuse.
+                Ok(None) | Err(_) => true,
+            })
+            .collect();
         untracked_files = paths.len();
-        if !paths.is_empty() {
+        if !paths.is_empty() || !linked.is_empty() {
             out.push_str("\n\n# untracked (new) files\n");
+        }
+        for link in &linked {
+            complete = false;
+            out.push_str(&format!(
+                "\n=== {link} (a junction or symlink, not followed) ===\n"
+            ));
         }
         for p in &paths {
             match read_untracked(root, p, limits) {
@@ -5621,6 +5648,126 @@ mod tests {
         );
         assert_eq!(served, compose(&DiffEndpoint::Commit(head), ""));
         assert!(!compose(&DiffEndpoint::Worktree, "keep.txt").contains("assume-unchanged"));
+    }
+
+    /// Whether this process runs as an administrator: at the high integrity level or above.
+    fn elevated() -> bool {
+        let system = std::env::var("SystemRoot").unwrap();
+        let out = std::process::Command::new(format!(r"{system}\System32\whoami.exe"))
+            .args(["/groups", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        let groups = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && groups.contains("S-1-16-"),
+            "{groups}"
+        );
+        groups.contains("S-1-16-12288") || groups.contains("S-1-16-16384")
+    }
+
+    /// Set for the process [`junctions_are_blocked_for_git_and_reported`] starts.
+    const BLOCKED: &str = "CROSS_REVIEW_TEST_BLOCK_JUNCTIONS";
+
+    /// The test below again, with Windows keeping Git from following junctions as the service has it. That
+    /// lasts for the life of a process, so it gets one of its own.
+    #[test]
+    fn junctions_are_blocked_for_git_and_reported() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_diff_never_shows_files_behind_a_junction", "--nocapture"])
+            .env(BLOCKED, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Git follows a junction that took a tracked directory's place, so the diff would hold files from
+    /// outside the checkout. It is refused, but only where such a file is part of it.
+    #[test]
+    fn a_diff_never_shows_files_behind_a_junction() {
+        let policy = std::env::var_os(BLOCKED).is_some();
+        if policy && !crate::winsec::block_junctions() {
+            eprintln!("skipping: junctions cannot be blocked here");
+            return;
+        }
+        let Some((dir, base, head)) = binding_repo("diff-junction", &[], "\n") else {
+            eprintln!("skipping: git unavailable");
+            return;
+        };
+        let root = dir.as_path();
+        let outside = temp_dir("diff-junction-outside");
+        fs::write(outside.as_path().join("lib.rs"), "OUTSIDE CONTENT\n").unwrap();
+        fs::write(outside.as_path().join("private-name.txt"), "OUTSIDE\n").unwrap();
+        let compose = |head: &DiffEndpoint, path: &str| {
+            compose_resolved(
+                root,
+                base.clone(),
+                SOURCE.to_string(),
+                head,
+                path,
+                Staging::default(),
+                None,
+                &Limits::default(),
+                &AtomicBool::new(false),
+                Instant::now(),
+            )
+            .map(|d| (d.text, d.complete))
+        };
+        let clean = compose(&DiffEndpoint::Worktree, "").unwrap();
+        assert!(clean.1);
+
+        // An untracked one is named, and nothing behind it is.
+        assert!(junction(&root.join("loose"), outside.as_path()));
+        // Windows still follows a junction an administrator made, as this test does on GitHub's runners.
+        // For anyone else the policy has to hold.
+        let blocked = policy && crate::winsec::is_blocked_junction(&root.join("loose"));
+        assert_eq!(blocked, policy && !elevated());
+        for path in ["", "loose", "loose/private-name.txt"] {
+            let (text, complete) = compose(&DiffEndpoint::Worktree, path).unwrap();
+            assert!(
+                text.contains("=== loose (a junction or symlink, not followed) ==="),
+                "{path}: {text}"
+            );
+            assert!(
+                !text.contains("OUTSIDE") && !text.contains("private-name"),
+                "{text}"
+            );
+            assert!(!complete);
+        }
+        fs::remove_dir(root.join("loose")).unwrap();
+        // Also when the review's root is below the repository's top.
+        assert!(junction(&root.join("src").join("loose"), outside.as_path()));
+        let (below, _) = super::super::git::untracked_paths(
+            &root.join("src"),
+            &Limits::default(),
+            &AtomicBool::new(false),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(!below.is_empty());
+        assert!(below.iter().all(|p| p.starts_with("loose/")), "{below:?}");
+        fs::remove_dir(root.join("src/loose")).unwrap();
+
+        fs::remove_dir_all(root.join("src")).unwrap();
+        assert!(junction(&root.join("src"), outside.as_path()));
+        // The premise: Git itself does show the outside file, unless Windows stops it.
+        let raw = git_out(root, &[], &["diff", &base]).unwrap();
+        assert_eq!(raw.contains("OUTSIDE CONTENT"), !blocked, "{raw}");
+        for path in ["", "src", "src/lib.rs"] {
+            let refused = compose(&DiffEndpoint::Worktree, path).unwrap_err();
+            assert_eq!(refused.code, "link_forbidden", "{path}");
+            assert!(refused.message.contains("'src'"), "{}", refused.message);
+        }
+        // What does not read through it still works.
+        let (text, _) = compose(&DiffEndpoint::Worktree, "keep.txt").unwrap();
+        assert!(text.contains("TWO"), "{text}");
+        for head in [DiffEndpoint::Index, DiffEndpoint::Commit(head)] {
+            assert_eq!(compose(&head, "").unwrap().0, clean.0);
+        }
     }
 
     #[test]

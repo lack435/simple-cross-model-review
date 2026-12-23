@@ -1350,6 +1350,7 @@ mod tests {
             stderr_truncated: false,
             stdout_lossy: false,
             stdout_incomplete: false,
+            stderr_incomplete: false,
             stdout_cap_hit: None,
         }
     }
@@ -1509,6 +1510,7 @@ mod tests {
                 stderr_truncated: false,
                 stdout_lossy: false,
                 stdout_incomplete: false,
+                stderr_incomplete: false,
                 stdout_cap_hit: None,
             };
             f(&mut out);
@@ -2298,6 +2300,7 @@ mod tests {
             stderr_truncated: false,
             stdout_lossy: false,
             stdout_incomplete: false,
+            stderr_incomplete: false,
             stdout_cap_hit: None,
         }
     }
@@ -2373,6 +2376,7 @@ mod tests {
             stderr_truncated: false,
             stdout_lossy: false,
             stdout_incomplete: false,
+            stderr_incomplete: false,
             stdout_cap_hit: None,
         };
         let err = ClaudeReviewer
@@ -2413,6 +2417,7 @@ mod tests {
             stderr_truncated: false,
             stdout_lossy: false,
             stdout_incomplete: false,
+            stderr_incomplete: false,
             stdout_cap_hit: None,
         };
         let err = ClaudeReviewer

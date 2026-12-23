@@ -293,12 +293,62 @@ fn untracked_by_ls_files(
     received_at: Instant,
 ) -> Result<Vec<String>, EvidenceError> {
     let args = ["ls-files", "-z", "--others", "--exclude-standard"].map(String::from);
-    let out = run(root, &args, limits, cancel, received_at)?;
-    Ok(out
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out =
+        run_output(root, &args, limits, cancel, received_at).map_err(GitFailure::into_evidence)?;
+    let mut paths: Vec<String> = out
+        .stdout
         .split('\0')
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .collect();
+    paths.extend(blocked_directories(root, &out, limits)?);
+    Ok(paths)
+}
+
+/// The untracked junctions Git was kept from following ([`confine_to_checkout`]), each as `dir/`. Git
+/// leaves such a directory out of its listing and says so only in a warning on stderr.
+fn blocked_directories(
+    root: &Path,
+    output: &crate::reviewer::RunOutcome,
+    limits: &Limits,
+) -> Result<Vec<String>, EvidenceError> {
+    if output.stderr_truncated || output.stderr_incomplete {
+        return Err(EvidenceError::new(
+            "limit_exceeded",
+            "git's warnings were cut short, so which directories it left out is unknown",
+        ));
+    }
+    let named: Vec<&str> = output
+        .stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("warning: could not open directory '"))
+        .filter_map(|rest| rest.rsplit_once("': "))
+        .map(|(dir, _)| dir.trim_end_matches('/'))
+        .collect();
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Named from the top of the working tree, while the listing is relative to `root`.
+    let top = work_tree(root, limits)?;
+    let prefix = canon(root)
+        .zip(canon(&top))
+        .and_then(|(root, top)| Some(root.strip_prefix(top).ok()?.to_path_buf()))
+        .unwrap_or_default();
+    Ok(named
+        .into_iter()
+        .filter(|dir| crate::winsec::is_blocked_junction(&top.join(dir)))
+        .filter_map(|dir| Path::new(dir).strip_prefix(&prefix).ok())
+        .map(|dir| format!("{}/", dir.to_string_lossy().replace('\\', "/")))
         .collect())
+}
+
+/// The top of `root`'s working tree.
+fn work_tree(root: &Path, limits: &Limits) -> Result<PathBuf, EvidenceError> {
+    match pinned(root) {
+        Some(layout) => Ok(layout.work_tree),
+        None => show_toplevel(root, limits),
+    }
 }
 
 /// The same list from `git status`, whose directory walk does use `core.fscache`. `None` when it
@@ -346,13 +396,18 @@ fn untracked_by_status(
         .map(String::from),
     );
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = run_classified(root, &borrowed, limits, cancel, received_at)?;
+    let out = run_output(root, &borrowed, limits, cancel, received_at)?;
+    let Ok(blocked) = blocked_directories(root, &out, limits) else {
+        return Ok(None);
+    };
     // `XY path\0` per entry. `--no-renames` keeps it to one path each, so no field without a status
     // can be mistaken for an entry.
     Ok(Some(
-        out.split('\0')
+        out.stdout
+            .split('\0')
             .filter_map(|entry| entry.strip_prefix("?? "))
             .map(str::to_string)
+            .chain(blocked)
             .collect(),
     ))
 }
@@ -733,9 +788,102 @@ pub fn write_blob(
     result
 }
 
+/// Runs [`junction_probe`] in this binary.
+pub const JUNCTION_PROBE_FLAG: &str = "--junction-probe";
+
+/// Keep every Git command this process starts from following a junction out of the checkout. Git treats a
+/// junction as a plain directory, and only Windows can stop it at the moment it opens a file: a check
+/// before or after leaves time for one to be swapped in. `false` if that is not in force.
+///
+/// It cannot be undone, and it would keep a Git or a copy of this program that is itself installed behind a
+/// junction from starting (Scoop's `current` is one). So it is tried in a process of its own first, and
+/// left off if that fails. [`numstat`] refuses such a diff either way.
+pub fn confine_to_checkout() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    starts(&exe, JUNCTION_PROBE_FLAG) && crate::winsec::block_junctions()
+}
+
+/// Whether Git and this program, which Git runs as its LFS filter, both start with junctions blocked.
+pub fn junction_probe() -> bool {
+    crate::winsec::block_junctions()
+        && crate::reviewer::on_path("git").is_some_and(|git| starts(&git, "--version"))
+        && std::env::current_exe().is_ok_and(|exe| starts(&exe, "--version"))
+}
+
+/// Whether `exe arg` runs and succeeds.
+fn starts(exe: &Path, arg: &str) -> bool {
+    let mut command = Command::new(exe);
+    command.arg(arg);
+    let never = AtomicBool::new(false);
+    crate::reviewer::run(command, "", Duration::from_secs(10), &never).is_ok_and(|o| o.success)
+}
+
+/// Finds the junction or symlink that a path passes through, looking at each directory once.
+pub struct Links<'a> {
+    top: &'a Path,
+    seen: std::collections::HashMap<String, bool>,
+}
+
+impl<'a> Links<'a> {
+    /// For paths relative to `top`, `/`-separated.
+    pub fn below(top: &'a Path) -> Self {
+        Self {
+            top,
+            seen: Default::default(),
+        }
+    }
+
+    /// The first directory above `rel` that is a link. The last component is not looked at, and a
+    /// directory that does not exist is no link.
+    pub fn above(&mut self, rel: &str) -> std::io::Result<Option<String>> {
+        for (end, _) in rel.match_indices('/') {
+            let dir = &rel[..end];
+            let link = match self.seen.get(dir) {
+                Some(link) => *link,
+                None => {
+                    // True for a junction too, but not for a reparse point that names no other place,
+                    // such as a cloud placeholder.
+                    let link = match std::fs::symlink_metadata(self.top.join(dir)) {
+                        Ok(meta) => meta.file_type().is_symlink(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(e) => return Err(e),
+                    };
+                    self.seen.insert(dir.to_string(), link);
+                    link
+                }
+            };
+            if link {
+                return Ok(Some(dir.to_string()));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Whether a diff of `spec` reads files from the working tree: a single endpoint, no `--cached`. An
+/// index or commit-to-commit diff compares stored objects.
+fn reads_worktree(spec: &[&str]) -> bool {
+    spec.len() == 1 && spec[0] != "--cached"
+}
+
+/// The most output [`numstat`] reads; a diff whose text fits the runner's cap comes nowhere near it.
+const MAX_NUMSTAT_BYTES: u64 = 64 * 1024 * 1024;
+
 /// `git diff --numstat` counts for a resolved spec: (files, insertions, deletions). A binary file
 /// counts toward `files` but contributes no line counts (git renders it as `-\t-`). Feeds the
 /// serve-record so the caller-facing `captured:` line reports what was served (mechanism 5).
+///
+/// **An error if a file in the diff was read through a link.** Git does not follow a symlink that took a
+/// tracked directory's place, but it does follow a junction, so the diff would hold the contents of files
+/// outside the checkout. Call this after [`diff`] and before using its text. Under
+/// [`confine_to_checkout`] Git cannot read them and reports them as deleted, which is refused too, because
+/// it is not true. Any other deleted file may be behind a link: only its committed content is shown, and a
+/// directory replaced by a symlink is a change like any other.
+///
+/// Without [`confine_to_checkout`], a junction removed again between the two commands is missed, and a
+/// submodule directory that is a junction shows the commit checked out at its target.
 pub fn numstat(
     root: &Path,
     spec: &[&str],
@@ -746,32 +894,126 @@ pub fn numstat(
     received_at: Instant,
 ) -> Result<(usize, usize, usize), EvidenceError> {
     let mut args = staging_overrides(root, spec, staging, limits, cancel, received_at)?;
-    args.extend([
-        "diff".to_string(),
-        "--numstat".to_string(),
-        "--no-ext-diff".to_string(),
-        "--no-textconv".to_string(),
-        SUBMODULE_COMMIT_ONLY.to_string(),
-    ]);
+    args.extend(
+        [
+            // Paths come relative to the top of the working tree whatever the repository configures.
+            "-c",
+            "diff.relative=false",
+            "diff",
+            "--raw",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            SUBMODULE_COMMIT_ONLY,
+        ]
+        .map(String::from),
+    );
     args.extend(spec.iter().map(|s| s.to_string()));
     if !path.is_empty() {
         args.push("--".into());
         args.push(path.to_string());
     }
-    let out = run(root, &args, limits, cancel, received_at)?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let budget = super::core::child_budget(received_at)
+        .min(Duration::from_millis(limits.operation_timeout_ms));
+    // Streamed because `-z` does not quote a path that is not UTF-8, which the text runner refuses.
+    let mut out = Vec::new();
+    let deadline = Instant::now() + budget;
+    let whole = stream(root, &args, MAX_NUMSTAT_BYTES, deadline, cancel, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    if !whole {
+        return Err(EvidenceError::new(
+            "limit_exceeded",
+            "the list of changed files is too long",
+        ));
+    }
+
     let (mut files, mut insertions, mut deletions) = (0usize, 0usize, 0usize);
-    for line in out.lines() {
-        let mut fields = line.split('\t');
-        let added = fields.next().unwrap_or("");
-        let deleted = fields.next().unwrap_or("");
-        if fields.next().is_none() {
-            continue; // not a numstat row (no path field)
+    let mut changed: Vec<(&[u8], bool)> = Vec::new();
+    let mut tokens = out.split(|b| *b == 0);
+    while let Some(token) = tokens.next() {
+        if token.starts_with(b":") {
+            // `:<modes and ids> <status>\0path\0`, or for a rename or copy `... R100\0old\0new\0`.
+            let status = token.rsplit(|b| *b == b' ').next().unwrap_or_default();
+            if matches!(status.first(), Some(b'R' | b'C')) {
+                tokens.next();
+            }
+            changed.push((tokens.next().unwrap_or_default(), status == b"D"));
+            continue;
         }
+        // `a\tb\tpath\0`, or for a rename or copy `a\tb\t\0old\0new\0`.
+        let mut fields = token.splitn(3, |b| *b == b'\t');
+        let (Some(added), Some(deleted), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            tokens.next();
+            tokens.next();
+        }
+        let count = |field: &[u8]| -> usize {
+            std::str::from_utf8(field)
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
         files += 1;
-        insertions += added.parse::<usize>().unwrap_or(0);
-        deletions += deleted.parse::<usize>().unwrap_or(0);
+        insertions += count(added);
+        deletions += count(deleted);
+    }
+    if reads_worktree(spec) && !changed.is_empty() {
+        refuse_links(root, &changed, limits)?;
     }
     Ok((files, insertions, deletions))
+}
+
+/// An error if any of `changed`, relative to the top of `root`'s working tree, passes through a link. One
+/// that Git reports deleted (`true`) counts only where the link is a junction Git was kept from following.
+fn refuse_links(
+    root: &Path,
+    changed: &[(&[u8], bool)],
+    limits: &Limits,
+) -> Result<(), EvidenceError> {
+    let top = work_tree(root, limits)?;
+    let mut links = Links::below(&top);
+    for (path, deleted) in changed {
+        let shown = String::from_utf8_lossy(path);
+        let unchecked = |why: String| {
+            EvidenceError::new(
+                "link_forbidden",
+                format!(
+                    "the diff was withheld: could not check whether '{}' is reached through a \
+                     junction or symlink: {why}",
+                    shown.escape_debug()
+                ),
+            )
+        };
+        let path = match std::str::from_utf8(path) {
+            Ok(path) => path,
+            Err(_) if *deleted => continue,
+            Err(e) => return Err(unchecked(e.to_string())),
+        };
+        if let Some(link) = links.above(path).map_err(|e| unchecked(e.to_string()))? {
+            if *deleted && !crate::winsec::is_blocked_junction(&top.join(&link)) {
+                continue;
+            }
+            return Err(EvidenceError::new(
+                "link_forbidden",
+                format!(
+                    "the diff was withheld: '{}' is a junction or symlink, so the changed file '{}' is \
+                     not the checkout's own and may be outside it. The user can replace the link with a \
+                     real directory; until then, a diff limited by `path` to files elsewhere still works",
+                    link.escape_debug(),
+                    shown.escape_debug()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The `-c` pairs re-applying [`Staging`]: a resolved `core.autocrlf`, and this binary as the LFS
@@ -804,7 +1046,6 @@ fn staging_overrides(
     // Only a working-tree diff (a single endpoint, no `--cached`) reads files through a filter; an
     // index or commit-to-commit diff compares stored objects. Those need no driver enumeration and
     // are never refused for one (review f2 on #156) -- the converged-hook binding is one.
-    let reads_worktree = spec.len() == 1 && spec[0] != "--cached";
     if let Some(value) = staging.autocrlf {
         args.extend(["-c".to_string(), value.config_override().to_string()]);
     }
@@ -816,7 +1057,7 @@ fn staging_overrides(
             format!("filter.{driver}.required=false"),
         ]);
     };
-    let drivers = if reads_worktree {
+    let drivers = if reads_worktree(spec) {
         isolated_filter_drivers(root, limits, cancel, received_at)?
     } else {
         Vec::new()
@@ -1209,6 +1450,17 @@ fn run_classified(
     cancel: &AtomicBool,
     received_at: Instant,
 ) -> Result<String, GitFailure> {
+    run_output(root, args, limits, cancel, received_at).map(|output| output.stdout)
+}
+
+/// [`run_classified`] with the command's warnings kept beside its output.
+fn run_output(
+    root: &Path,
+    args: &[&str],
+    limits: &Limits,
+    cancel: &AtomicBool,
+    received_at: Instant,
+) -> Result<crate::reviewer::RunOutcome, GitFailure> {
     let bin = crate::reviewer::on_path("git").ok_or(GitFailure::NoGit)?;
     let mut command = Command::new(bin);
     command
@@ -1219,7 +1471,9 @@ fn run_classified(
         .env("GIT_CONFIG_GLOBAL", "NUL")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_PAGER", "")
-        .env("PAGER", "");
+        .env("PAGER", "")
+        // Messages in English: `blocked_directories` reads one.
+        .env("LC_ALL", "C");
     isolate_env(&mut command, root);
     // Computed here, immediately before the spawn, so the lookup and setup above are charged to the
     // request rather than to the child.
@@ -1285,7 +1539,7 @@ fn run_classified(
             "git output was truncated, incomplete, or not valid UTF-8",
         )));
     }
-    Ok(output.stdout)
+    Ok(output)
 }
 
 /// Added to a failed command's message in a partial clone, where Git's own words for a missing object
@@ -3025,6 +3279,73 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let result = history(&root, "", "", &Limits::default(), &cancel, Instant::now());
         assert!(result.is_err());
+    }
+
+    /// `numstat` for a working-tree diff of `root` against HEAD.
+    fn worktree_counts(root: &Path) -> Result<(usize, usize, usize), EvidenceError> {
+        let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
+        let staging = Staging::default();
+        numstat(
+            root,
+            &["HEAD"],
+            "",
+            staging,
+            &limits,
+            &cancel,
+            Instant::now(),
+        )
+    }
+
+    /// The counts come from one listing of changes and line counts, in which a rename has a different
+    /// shape. Only its new name is a file in the working tree.
+    #[test]
+    fn changes_are_counted_and_checked_for_links() {
+        let Some((_dir, r, other)) = layout_fixture("numstat-links") else {
+            return;
+        };
+        for sub in ["a/deep", "gone", "moved"] {
+            std::fs::create_dir_all(r.join(sub)).unwrap();
+        }
+        let long = "one\ntwo\nthree\nfour\nfive\nsix\n";
+        std::fs::write(r.join("a/deep/f.txt"), "f\n").unwrap();
+        std::fs::write(r.join("gone/g.txt"), "g\n").unwrap();
+        std::fs::write(r.join("moved/m.txt"), long).unwrap();
+        std::fs::write(r.join("bin"), [0u8, 1, 2]).unwrap();
+        sh(&r, &["add", "-A"]);
+        sh(&r, &["commit", "-qm", "more"]);
+        assert_eq!(worktree_counts(&r).unwrap(), (0, 0, 0));
+
+        std::fs::write(r.join("bin"), [0u8, 3]).unwrap();
+        std::fs::write(r.join("a/deep/f.txt"), "f\nmore\n").unwrap();
+        std::fs::remove_dir_all(r.join("gone")).unwrap();
+        std::fs::remove_dir_all(r.join("moved")).unwrap();
+        std::fs::create_dir(r.join("new")).unwrap();
+        std::fs::write(r.join("new/m.txt"), format!("{long}seven\n")).unwrap();
+        sh(&r, &["add", "-N", "new/m.txt"]);
+        // `bin`, `f.txt` +1, `g.txt` -1, and the rename +1.
+        assert_eq!(worktree_counts(&r).unwrap(), (4, 2, 1));
+
+        // A link where only deleted files were hides nothing and shows nothing.
+        junction(&r.join("gone"), &other);
+        assert_eq!(worktree_counts(&r).unwrap(), (4, 2, 1));
+
+        // The new name of a rename, and a link higher up than the file's own directory. The
+        // repository's configuration cannot change what the paths are relative to.
+        let elsewhere = other.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::rename(r.join("new"), elsewhere.join("new")).unwrap();
+        junction(&r.join("new"), &elsewhere.join("new"));
+        assert!(worktree_counts(&r).unwrap_err().message.contains("'new'"));
+        std::fs::remove_dir(r.join("new")).unwrap();
+        std::fs::rename(r.join("a"), elsewhere.join("a")).unwrap();
+        junction(&r.join("a"), &elsewhere.join("a"));
+        sh(&r, &["config", "diff.relative", "true"]);
+        std::fs::create_dir(r.join("below")).unwrap();
+        for root in [r.clone(), r.join("below")] {
+            let refused = worktree_counts(&root).unwrap_err();
+            assert_eq!(refused.code, "link_forbidden");
+            assert!(refused.message.contains("'a'"), "{}", refused.message);
+        }
     }
 
     // ---- issue #218: git metadata must not resolve outside the served root ----
