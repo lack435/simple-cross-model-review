@@ -245,7 +245,7 @@ an untracked junction is named but not followed. Where Windows can do it (verifi
 Windows 11), the evidence server also has Windows refuse to follow a junction that no administrator
 created, for itself and every Git it starts, so one swapped in during a diff is not followed either.
 That part is off if Git or `cross-review.exe` is itself installed behind such a junction, as Scoop does. Not refreshing the index means files whose timestamps
-changed but whose content did not are compared again on every diff (about 2 s for 10,000 files); if
+changed but whose content did not are compared again on every diff (about 3 s for 8,000 files of 12 KB); if
 diffs are slow after a copy or a restore, run `git status` once in the checkout. Because system config is disabled, the
 server sets one value back itself: Git for Windows' read-side `core.fscache=true` (issue #226), which keeps large working trees
 inside the per-command time limit. Status, ls-files and full-diff output were byte-identical with and without it on the

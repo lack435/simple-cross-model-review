@@ -200,6 +200,16 @@ pub fn revision(
     run(root, &args, limits, cancel, received_at)
 }
 
+/// A tracked diff and what is in it. A binary file counts toward `files` but has no line counts. The counts
+/// feed the serve-record, so the caller-facing `captured:` line reports what was served (mechanism 5).
+#[derive(Debug)]
+pub struct Diff {
+    pub text: String,
+    pub files: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+}
+
 /// Diff the working tree (or a commit range) against a resolved base, live.
 ///
 /// `spec` is the already-resolved endpoint list the handler built — `["<base_id>"]` for the
@@ -212,6 +222,20 @@ pub fn revision(
 ///
 /// `staging` re-applies how native Git would stage the working tree: the checkout's resolved
 /// `core.autocrlf` ([`effective_autocrlf`], issue #135) and the LFS clean filter (issue #150).
+///
+/// Everything comes from one Git run (issue #238). Git reads every file whose timestamp is newer than the
+/// index says, even if its content did not change, and does so again for a second run and also for a
+/// second format such as `--numstat`. `--raw` costs nothing extra, so the changed paths come from there and
+/// the line counts from the patch.
+///
+/// **An error if a file in the diff was read through a link.** Git does not follow a symlink that took a
+/// tracked directory's place, but it does follow a junction, so the diff would hold the contents of files
+/// outside the checkout. Under [`confine_to_checkout`] Git cannot read them and reports them as deleted,
+/// which is refused too, because it is not true. Any other deleted file may be behind a link: only its
+/// committed content is shown, and a directory replaced by a symlink is a change like any other.
+///
+/// Without [`confine_to_checkout`], a junction removed again before the check is missed, and a submodule
+/// directory that is a junction shows the commit checked out at its target.
 pub fn diff(
     root: &Path,
     spec: &[&str],
@@ -220,20 +244,169 @@ pub fn diff(
     limits: &Limits,
     cancel: &AtomicBool,
     received_at: Instant,
-) -> Result<String, EvidenceError> {
+) -> Result<Diff, EvidenceError> {
     let mut args = staging_overrides(root, spec, staging, limits, cancel, received_at)?;
-    args.extend([
-        "diff".to_string(),
-        "--no-ext-diff".to_string(),
-        "--no-textconv".to_string(),
-        SUBMODULE_COMMIT_ONLY.to_string(),
-    ]);
+    args.extend(
+        [
+            // Paths come relative to the top of the working tree whatever the repository configures.
+            "-c",
+            "diff.relative=false",
+            "diff",
+            "--raw",
+            "--patch",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            SUBMODULE_COMMIT_ONLY,
+        ]
+        .map(String::from),
+    );
     args.extend(spec.iter().map(|s| s.to_string()));
     if !path.is_empty() {
         args.push("--".into());
         args.push(path.to_string());
     }
-    run(root, &args, limits, cancel, received_at)
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_classified(root, &args, limits, cancel, received_at)
+        .map_err(|failure| explain_diff_failure(failure, spec))?;
+    let (changed, patch) = split_raw(&out).ok_or_else(|| {
+        EvidenceError::new(
+            "provider_failed",
+            "git diff did not list the changed files in a form this server can read",
+        )
+    })?;
+    if reads_worktree(spec) && !changed.is_empty() {
+        refuse_links(root, &changed, limits)?;
+    }
+    let (files, insertions, deletions) = count_changes(patch);
+    Ok(Diff {
+        text: patch.to_string(),
+        files,
+        insertions,
+        deletions,
+    })
+}
+
+/// Say what may help when a working-tree diff ran out of time. Git compares a file with a new timestamp on
+/// every diff, because the evidence service does not let it write the index (`diff.autoRefreshIndex` in
+/// [`ISOLATED_PREFIX`]).
+fn explain_diff_failure(failure: GitFailure, spec: &[&str]) -> EvidenceError {
+    let late = matches!(failure, GitFailure::OutOfTime(_));
+    let mut error = failure.into_evidence();
+    if late && reads_worktree(spec) {
+        error.message.push_str(
+            ". If many files in the checkout have new timestamps but the same content, as after a copy or \
+             a restore, the user can run `git status` there once to make its diffs fast again",
+        );
+    }
+    error
+}
+
+/// A path a diff lists. Bytes, because it need not be UTF-8.
+#[derive(Debug, PartialEq)]
+struct Changed {
+    path: Vec<u8>,
+    deleted: bool,
+}
+
+/// Split `git diff --raw --patch` output into the paths it lists and the patch. `None` if it does not have
+/// that form. A file that only has a new timestamp is listed too.
+fn split_raw(out: &str) -> Option<(Vec<Changed>, &str)> {
+    let mut changed = Vec::new();
+    let mut rest = out;
+    while !rest.is_empty() {
+        let (line, tail) = rest.split_once('\n')?;
+        rest = tail;
+        if line.is_empty() {
+            break;
+        }
+        // `:<modes and ids> <status>\t<path>`, or for a rename or copy `... R100\t<old>\t<new>`.
+        let mut fields = line.strip_prefix(':')?.split('\t');
+        let deleted = fields.next()?.ends_with(" D");
+        let path = unquote(fields.next_back()?)?;
+        changed.push(Changed { path, deleted });
+    }
+    Some((changed, rest))
+}
+
+/// A path as Git prints it: as it is, or in double quotes with C escapes if it has unusual characters.
+fn unquote(shown: &str) -> Option<Vec<u8>> {
+    let Some(quoted) = shown.strip_prefix('"') else {
+        return Some(shown.as_bytes().to_vec());
+    };
+    let mut bytes = quoted.strip_suffix('"')?.bytes();
+    let mut path = Vec::new();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            path.push(byte);
+            continue;
+        }
+        path.push(match bytes.next()? {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            same @ (b'"' | b'\\') => same,
+            first @ b'0'..=b'3' => {
+                let mut digit = || bytes.next().filter(|d| (b'0'..=b'7').contains(d));
+                let (second, third) = (digit()?, digit()?);
+                (first - b'0') << 6 | (second - b'0') << 3 | (third - b'0')
+            }
+            _ => return None,
+        });
+    }
+    Some(path)
+}
+
+/// Files, added lines and deleted lines in a patch. The length each hunk states decides what is a line of
+/// it, so a changed line that looks like a header counts as a line.
+fn count_changes(patch: &str) -> (usize, usize, usize) {
+    // `<start>[,<count>]`, the count being 1 when left out.
+    let length = |range: &str| -> Option<usize> {
+        match range.split_once(',') {
+            Some((_, count)) => count.parse().ok(),
+            None => Some(1),
+        }
+    };
+    let hunk = |line: &str| -> Option<(usize, usize)> {
+        let mut ranges = line.strip_prefix("@@ -")?.split(' ');
+        let old = length(ranges.next()?)?;
+        let new = length(ranges.next()?.strip_prefix('+')?)?;
+        Some((old, new))
+    };
+    let (mut files, mut insertions, mut deletions) = (0usize, 0usize, 0usize);
+    let mut lines = patch.split('\n');
+    while let Some(line) = lines.next() {
+        if line.starts_with("diff --git ") {
+            files += 1;
+        }
+        let Some((mut old, mut new)) = hunk(line) else {
+            continue;
+        };
+        while old > 0 || new > 0 {
+            let Some(line) = lines.next() else { break };
+            match line.bytes().next() {
+                Some(b'+') => {
+                    insertions += 1;
+                    new = new.saturating_sub(1);
+                }
+                Some(b'-') => {
+                    deletions += 1;
+                    old = old.saturating_sub(1);
+                }
+                // "\ No newline at end of file"
+                Some(b'\\') => {}
+                _ => {
+                    old = old.saturating_sub(1);
+                    new = new.saturating_sub(1);
+                }
+            }
+        }
+    }
+    (files, insertions, deletions)
 }
 
 /// Whether the tracked files alone already rule out a complete [`reviewable_paths`]: there are more
@@ -542,6 +715,9 @@ fn contained(job: &crate::winjob::JobObject, child: &mut std::process::Child) ->
     job.assign(child) || matches!(child.try_wait(), Ok(Some(_)))
 }
 
+/// The most of a streamed command's stderr that goes in an error message.
+const MAX_STREAM_STDERR: u64 = 4096;
+
 /// Stream a Git command's raw output into `sink` (binary-safe and of any length; the text runner is
 /// neither), with the same isolated configuration as every other command. Bounded like the runner
 /// (#180 review f3): git runs in a kill-on-close job object, and passing `deadline`, a cancel, more
@@ -572,7 +748,7 @@ fn stream(
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
     // Assigned right after it starts, like every other evidence command, not created suspended inside
     // the job: finding the thread to resume means listing every thread on the machine, which took up to
     // 3 s on a busy one, and each diff streams once.
@@ -603,7 +779,19 @@ fn stream(
             }
         }
     });
-    let out_of_time = || fail(format!("`{what}` ran out of time"));
+    // The start of what git says on stderr, for the message if it fails. The rest is read and dropped, so
+    // that git cannot block on a full pipe.
+    let (say, said) = sync_channel::<Vec<u8>>(1);
+    if let Some(mut err) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = (&mut err).take(MAX_STREAM_STDERR).read_to_end(&mut text);
+            let _ = say.send(text);
+            let _ = std::io::copy(&mut err, &mut std::io::sink());
+        });
+    }
+    let out_of_time =
+        || EvidenceError::new("deadline_exceeded", format!("`{what}` ran out of time"));
     let mut total: u64 = 0;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -635,7 +823,15 @@ fn stream(
     loop {
         match child.try_wait().map_err(|e| fail(e.to_string()))? {
             Some(status) if status.success() => return Ok(true),
-            Some(_) => return Err(fail(format!("`{what}` failed"))),
+            Some(status) => {
+                let said = said
+                    .recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_default();
+                return Err(fail(format!(
+                    "`{what}` failed ({status}): {}",
+                    String::from_utf8_lossy(&said).trim()
+                )));
+            }
             None if Instant::now() >= deadline => return Err(out_of_time()),
             None => std::thread::sleep(Duration::from_millis(10)),
         }
@@ -797,7 +993,7 @@ pub const JUNCTION_PROBE_FLAG: &str = "--junction-probe";
 ///
 /// It cannot be undone, and it would keep a Git or a copy of this program that is itself installed behind a
 /// junction from starting (Scoop's `current` is one). So it is tried in a process of its own first, and
-/// left off if that fails. [`numstat`] refuses such a diff either way.
+/// left off if that fails. [`diff`] refuses to show such files either way.
 pub fn confine_to_checkout() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -868,119 +1064,12 @@ fn reads_worktree(spec: &[&str]) -> bool {
     spec.len() == 1 && spec[0] != "--cached"
 }
 
-/// The most output [`numstat`] reads; a diff whose text fits the runner's cap comes nowhere near it.
-const MAX_NUMSTAT_BYTES: u64 = 64 * 1024 * 1024;
-
-/// `git diff --numstat` counts for a resolved spec: (files, insertions, deletions). A binary file
-/// counts toward `files` but contributes no line counts (git renders it as `-\t-`). Feeds the
-/// serve-record so the caller-facing `captured:` line reports what was served (mechanism 5).
-///
-/// **An error if a file in the diff was read through a link.** Git does not follow a symlink that took a
-/// tracked directory's place, but it does follow a junction, so the diff would hold the contents of files
-/// outside the checkout. Call this after [`diff`] and before using its text. Under
-/// [`confine_to_checkout`] Git cannot read them and reports them as deleted, which is refused too, because
-/// it is not true. Any other deleted file may be behind a link: only its committed content is shown, and a
-/// directory replaced by a symlink is a change like any other.
-///
-/// Without [`confine_to_checkout`], a junction removed again between the two commands is missed, and a
-/// submodule directory that is a junction shows the commit checked out at its target.
-pub fn numstat(
-    root: &Path,
-    spec: &[&str],
-    path: &str,
-    staging: Staging,
-    limits: &Limits,
-    cancel: &AtomicBool,
-    received_at: Instant,
-) -> Result<(usize, usize, usize), EvidenceError> {
-    let mut args = staging_overrides(root, spec, staging, limits, cancel, received_at)?;
-    args.extend(
-        [
-            // Paths come relative to the top of the working tree whatever the repository configures.
-            "-c",
-            "diff.relative=false",
-            "diff",
-            "--raw",
-            "--numstat",
-            "-z",
-            "--no-ext-diff",
-            "--no-textconv",
-            SUBMODULE_COMMIT_ONLY,
-        ]
-        .map(String::from),
-    );
-    args.extend(spec.iter().map(|s| s.to_string()));
-    if !path.is_empty() {
-        args.push("--".into());
-        args.push(path.to_string());
-    }
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let budget = super::core::child_budget(received_at)
-        .min(Duration::from_millis(limits.operation_timeout_ms));
-    // Streamed because `-z` does not quote a path that is not UTF-8, which the text runner refuses.
-    let mut out = Vec::new();
-    let deadline = Instant::now() + budget;
-    let whole = stream(root, &args, MAX_NUMSTAT_BYTES, deadline, cancel, |chunk| {
-        out.extend_from_slice(chunk);
-        Ok(())
-    })?;
-    if !whole {
-        return Err(EvidenceError::new(
-            "limit_exceeded",
-            "the list of changed files is too long",
-        ));
-    }
-
-    let (mut files, mut insertions, mut deletions) = (0usize, 0usize, 0usize);
-    let mut changed: Vec<(&[u8], bool)> = Vec::new();
-    let mut tokens = out.split(|b| *b == 0);
-    while let Some(token) = tokens.next() {
-        if token.starts_with(b":") {
-            // `:<modes and ids> <status>\0path\0`, or for a rename or copy `... R100\0old\0new\0`.
-            let status = token.rsplit(|b| *b == b' ').next().unwrap_or_default();
-            if matches!(status.first(), Some(b'R' | b'C')) {
-                tokens.next();
-            }
-            changed.push((tokens.next().unwrap_or_default(), status == b"D"));
-            continue;
-        }
-        // `a\tb\tpath\0`, or for a rename or copy `a\tb\t\0old\0new\0`.
-        let mut fields = token.splitn(3, |b| *b == b'\t');
-        let (Some(added), Some(deleted), Some(path)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if path.is_empty() {
-            tokens.next();
-            tokens.next();
-        }
-        let count = |field: &[u8]| -> usize {
-            std::str::from_utf8(field)
-                .ok()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0)
-        };
-        files += 1;
-        insertions += count(added);
-        deletions += count(deleted);
-    }
-    if reads_worktree(spec) && !changed.is_empty() {
-        refuse_links(root, &changed, limits)?;
-    }
-    Ok((files, insertions, deletions))
-}
-
 /// An error if any of `changed`, relative to the top of `root`'s working tree, passes through a link. One
-/// that Git reports deleted (`true`) counts only where the link is a junction Git was kept from following.
-fn refuse_links(
-    root: &Path,
-    changed: &[(&[u8], bool)],
-    limits: &Limits,
-) -> Result<(), EvidenceError> {
+/// that Git reports deleted counts only where the link is a junction Git was kept from following.
+fn refuse_links(root: &Path, changed: &[Changed], limits: &Limits) -> Result<(), EvidenceError> {
     let top = work_tree(root, limits)?;
     let mut links = Links::below(&top);
-    for (path, deleted) in changed {
+    for Changed { path, deleted } in changed {
         let shown = String::from_utf8_lossy(path);
         let unchecked = |why: String| {
             EvidenceError::new(
@@ -3281,7 +3370,170 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// `numstat` for a working-tree diff of `root` against HEAD.
+    /// The text of [`super::diff`].
+    fn diff(
+        root: &Path,
+        spec: &[&str],
+        path: &str,
+        staging: Staging,
+        limits: &Limits,
+        cancel: &AtomicBool,
+        received_at: Instant,
+    ) -> Result<String, EvidenceError> {
+        super::diff(root, spec, path, staging, limits, cancel, received_at).map(|d| d.text)
+    }
+
+    /// The counts of [`super::diff`].
+    fn numstat(
+        root: &Path,
+        spec: &[&str],
+        path: &str,
+        staging: Staging,
+        limits: &Limits,
+        cancel: &AtomicBool,
+        received_at: Instant,
+    ) -> Result<(usize, usize, usize), EvidenceError> {
+        super::diff(root, spec, path, staging, limits, cancel, received_at)
+            .map(|d| (d.files, d.insertions, d.deletions))
+    }
+
+    /// The patch is what `git diff` alone prints, and the counts are what `--numstat` gives, including for
+    /// names Git quotes, changed lines that look like headers, and output settings of the repository's own.
+    #[test]
+    fn one_run_gives_the_same_patch_and_counts_issue_238() {
+        let Some((_dir, r, _other)) = layout_fixture("diff-one-run") else {
+            return;
+        };
+        let w = |name: &str, text: &str| std::fs::write(r.join(name), text).unwrap();
+        w("dashes.sql", "-- one\n++ two\n@@ -1,9 +1,9 @@\n\nkeep\n");
+        w("näme ✓.txt", "a\nb\n");
+        w("no-newline", "a\nb");
+        w("moved.txt", "1\n2\n3\n4\n5\n6\n7\n8\n");
+        w("gone.txt", "x\n");
+        w("empty", "");
+        std::fs::write(r.join("bin"), [0u8, 1]).unwrap();
+        sh(&r, &["add", "-A"]);
+        sh(&r, &["commit", "-qm", "base"]);
+        w(
+            "dashes.sql",
+            "-- 1\n++ two\n\n@@ -1 +1 @@\ndiff --git a/x b/x\nkeep\n",
+        );
+        w("näme ✓.txt", "a\nc\nd\n");
+        w("no-newline", "a\nc");
+        std::fs::rename(r.join("moved.txt"), r.join("to ü.txt")).unwrap();
+        w("to ü.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+        std::fs::remove_file(r.join("gone.txt")).unwrap();
+        w("empty", "now\n");
+        std::fs::write(r.join("bin"), [0u8, 2]).unwrap();
+        w("added.txt", "one\n");
+        sh(&r, &["add", "-A"]);
+
+        let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
+        let plain = |format: &[&str]| {
+            let mut args = vec!["diff", "--no-color"];
+            args.extend(format);
+            args.push("HEAD");
+            run_classified(&r, &args, &limits, &cancel, Instant::now()).unwrap()
+        };
+        for setting in [
+            ["user.name", "x"],
+            ["core.quotePath", "false"],
+            ["diff.suppressBlankEmpty", "true"],
+            ["color.ui", "always"],
+            ["diff.context", "0"],
+            ["diff.noprefix", "true"],
+            ["diff.renames", "false"],
+        ] {
+            sh(&r, &["config", setting[0], setting[1]]);
+            let numbers = plain(&["--numstat"]);
+            let sum = |column: usize| -> usize {
+                let cell = |l: &str| l.split('\t').nth(column).unwrap().parse().unwrap_or(0);
+                numbers.lines().map(cell).sum()
+            };
+            let now = Instant::now();
+            let got =
+                super::diff(&r, &["HEAD"], "", Staging::default(), &limits, &cancel, now).unwrap();
+            assert_eq!(got.text, plain(&[]), "{setting:?}");
+            assert!(got.text.contains("diff --git"), "{setting:?}");
+            assert_eq!(
+                (got.files, got.insertions, got.deletions),
+                (numbers.lines().count(), sum(0), sum(1)),
+                "{setting:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_paths_are_read_back_and_other_output_is_refused() {
+        assert_eq!(unquote("a b/c").unwrap(), b"a b/c");
+        assert_eq!(unquote(r#""a\tb\"c\\d""#).unwrap(), b"a\tb\"c\\d");
+        assert_eq!(unquote(r#""n\303\244\377""#).unwrap(), b"n\xc3\xa4\xff");
+        for bad in [r#""a"#, r#""a\q""#, r#""a\30""#, r#""a\""#] {
+            assert_eq!(unquote(bad), None, "{bad}");
+        }
+        let raw = ":1 1 a b R100\told\tnew\n:1 0 a 0 D\tgone\n\npatch\n";
+        let (changed, patch) = split_raw(raw).unwrap();
+        let entry = |path: &[u8], deleted| Changed {
+            path: path.to_vec(),
+            deleted,
+        };
+        assert_eq!(changed, [entry(b"new", false), entry(b"gone", true)]);
+        assert_eq!(patch, "patch\n");
+        assert_eq!(split_raw("").unwrap().1, "");
+        assert!(split_raw("diff --git a/x b/x\n").is_none());
+    }
+
+    /// Issue #238: a file with a new timestamp and the same content is no change, and one with the same
+    /// size and other content is.
+    #[test]
+    fn a_new_timestamp_alone_is_no_change() {
+        let Some((_dir, r, _other)) = layout_fixture("diff-stale") else {
+            return;
+        };
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(r.join(name), "same\n").unwrap();
+        }
+        sh(&r, &["add", "-A"]);
+        sh(&r, &["commit", "-qm", "base"]);
+        let later = std::time::SystemTime::now() + Duration::from_secs(100);
+        for (name, text) in [("a.txt", "same\n"), ("b.txt", "edit\n")] {
+            std::fs::write(r.join(name), text).unwrap();
+            let file = std::fs::File::options().write(true).open(r.join(name));
+            file.unwrap().set_modified(later).unwrap();
+        }
+        assert_eq!(worktree_counts(&r).unwrap(), (1, 1, 1));
+    }
+
+    #[test]
+    fn a_working_tree_diff_out_of_time_says_what_may_help() {
+        let hinted = |failure, spec: &[&str]| {
+            explain_diff_failure(failure, spec)
+                .message
+                .contains("`git status`")
+        };
+        assert!(hinted(out_of_time(), &["HEAD"]));
+        assert!(!hinted(out_of_time(), &["--cached", "HEAD"]));
+        assert!(!hinted(out_of_time(), &["a", "b"]));
+        assert!(!hinted(failed(), &["HEAD"]));
+    }
+
+    #[test]
+    fn a_failed_stream_says_why() {
+        let Some((_dir, r, _other)) = layout_fixture("stream-error") else {
+            return;
+        };
+        let never = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let e = cat_blob(&r, &"1".repeat(40), 100, deadline, &never, |_| Ok(())).unwrap_err();
+        assert_eq!(e.code, "provider_failed");
+        assert!(
+            e.message.contains("exit code: 128") && e.message.contains("fatal: "),
+            "{}",
+            e.message
+        );
+    }
+
+    /// [`numstat`] for a working-tree diff of `root` against HEAD.
     fn worktree_counts(root: &Path) -> Result<(usize, usize, usize), EvidenceError> {
         let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
         let staging = Staging::default();
