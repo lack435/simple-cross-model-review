@@ -313,10 +313,10 @@ fn blocked_directories(
     output: &crate::reviewer::RunOutcome,
     limits: &Limits,
 ) -> Result<Vec<String>, EvidenceError> {
-    if output.stderr_truncated {
+    if output.stderr_truncated || output.stderr_incomplete {
         return Err(EvidenceError::new(
             "limit_exceeded",
-            "git gave too many warnings to tell which directories it left out",
+            "git's warnings were cut short, so which directories it left out is unknown",
         ));
     }
     let named: Vec<&str> = output

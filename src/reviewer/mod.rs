@@ -1834,6 +1834,8 @@ pub struct RunOutcome {
     /// cleanly. The Perforce capture treats this like truncation: an incomplete list or diff must
     /// not be parsed as a whole and seed an elision baseline.
     pub stdout_incomplete: bool,
+    /// The same for stderr.
+    pub stderr_incomplete: bool,
     /// Set when an **armed** stdout stream overran its byte or line bound and the reader
     /// terminated the child at that point (`StdoutLimits::terminate_at_cap`). Names which bound
     /// tripped so the armed parser can report an accurate `OUTPUT_TRUNCATED`. `None` on every
@@ -2130,6 +2132,7 @@ pub fn run_observed(
         stderr_truncated: stderr.truncated,
         stdout_lossy: stdout.lossy,
         stdout_incomplete: stdout.incomplete,
+        stderr_incomplete: stderr.incomplete,
         stdout_cap_hit,
         stdout: stdout.text,
         stderr: stderr.text,
@@ -2823,6 +2826,7 @@ mod drain_tests {
             stderr_truncated: false,
             stdout_lossy: false,
             stdout_incomplete: false,
+            stderr_incomplete: false,
             stdout_cap_hit: None,
         };
         let diagnostics = out.diagnostics();
@@ -2861,6 +2865,7 @@ mod drain_tests {
             stderr_truncated: false,
             stdout_lossy: false,
             stdout_incomplete: false,
+            stderr_incomplete: false,
             stdout_cap_hit: None,
         };
         let failure = truncation_failure(cfg.primary(), &out).expect("a truncation failure");
@@ -2900,6 +2905,7 @@ mod drain_tests {
             stderr_truncated: false,
             stdout_lossy: false,
             stdout_incomplete: false,
+            stderr_incomplete: false,
             stdout_cap_hit: None,
         };
 
@@ -2995,6 +3001,7 @@ mod drain_tests {
             stderr_truncated: true,
             stdout_lossy: false,
             stdout_incomplete: false,
+            stderr_incomplete: false,
             stdout_cap_hit: None,
         };
         let failure = failure_for(&cfg, cfg.primary(), &out);
