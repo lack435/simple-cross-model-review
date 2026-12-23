@@ -733,9 +733,66 @@ pub fn write_blob(
     result
 }
 
+/// Finds the junction or symlink that a path passes through, looking at each directory once.
+pub struct Links<'a> {
+    top: &'a Path,
+    seen: std::collections::HashMap<String, bool>,
+}
+
+impl<'a> Links<'a> {
+    /// For paths relative to `top`, `/`-separated.
+    pub fn below(top: &'a Path) -> Self {
+        Self {
+            top,
+            seen: Default::default(),
+        }
+    }
+
+    /// The first directory above `rel` that is a link. The last component is not looked at, and a
+    /// directory that does not exist is no link.
+    pub fn above(&mut self, rel: &str) -> std::io::Result<Option<String>> {
+        for (end, _) in rel.match_indices('/') {
+            let dir = &rel[..end];
+            let link = match self.seen.get(dir) {
+                Some(link) => *link,
+                None => {
+                    // True for a junction too, but not for a reparse point that names no other place,
+                    // such as a cloud placeholder.
+                    let link = match std::fs::symlink_metadata(self.top.join(dir)) {
+                        Ok(meta) => meta.file_type().is_symlink(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(e) => return Err(e),
+                    };
+                    self.seen.insert(dir.to_string(), link);
+                    link
+                }
+            };
+            if link {
+                return Ok(Some(dir.to_string()));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Whether a diff of `spec` reads files from the working tree: a single endpoint, no `--cached`. An
+/// index or commit-to-commit diff compares stored objects.
+fn reads_worktree(spec: &[&str]) -> bool {
+    spec.len() == 1 && spec[0] != "--cached"
+}
+
+/// The most output [`numstat`] reads; a diff whose text fits the runner's cap comes nowhere near it.
+const MAX_NUMSTAT_BYTES: u64 = 64 * 1024 * 1024;
+
 /// `git diff --numstat` counts for a resolved spec: (files, insertions, deletions). A binary file
 /// counts toward `files` but contributes no line counts (git renders it as `-\t-`). Feeds the
 /// serve-record so the caller-facing `captured:` line reports what was served (mechanism 5).
+///
+/// **An error if a file in the diff was read through a link.** Git does not follow a symlink that took a
+/// tracked directory's place, but it does follow a junction, so the diff would hold the contents of files
+/// outside the checkout. Call this after [`diff`] and before using its text. A deleted file is not
+/// checked: only its committed content is shown, and a directory replaced by a symlink is a change like
+/// any other. A submodule's own directory may be a junction, which shows only the commit it is at.
 pub fn numstat(
     root: &Path,
     spec: &[&str],
@@ -746,32 +803,120 @@ pub fn numstat(
     received_at: Instant,
 ) -> Result<(usize, usize, usize), EvidenceError> {
     let mut args = staging_overrides(root, spec, staging, limits, cancel, received_at)?;
-    args.extend([
-        "diff".to_string(),
-        "--numstat".to_string(),
-        "--no-ext-diff".to_string(),
-        "--no-textconv".to_string(),
-        SUBMODULE_COMMIT_ONLY.to_string(),
-    ]);
+    args.extend(
+        [
+            // Paths come relative to the top of the working tree whatever the repository configures.
+            "-c",
+            "diff.relative=false",
+            "diff",
+            "--raw",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            SUBMODULE_COMMIT_ONLY,
+        ]
+        .map(String::from),
+    );
     args.extend(spec.iter().map(|s| s.to_string()));
     if !path.is_empty() {
         args.push("--".into());
         args.push(path.to_string());
     }
-    let out = run(root, &args, limits, cancel, received_at)?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let budget = super::core::child_budget(received_at)
+        .min(Duration::from_millis(limits.operation_timeout_ms));
+    // Streamed because `-z` does not quote a path that is not UTF-8, which the text runner refuses.
+    let mut out = Vec::new();
+    let deadline = Instant::now() + budget;
+    let whole = stream(root, &args, MAX_NUMSTAT_BYTES, deadline, cancel, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    if !whole {
+        return Err(EvidenceError::new(
+            "limit_exceeded",
+            "the list of changed files is too long",
+        ));
+    }
+
     let (mut files, mut insertions, mut deletions) = (0usize, 0usize, 0usize);
-    for line in out.lines() {
-        let mut fields = line.split('\t');
-        let added = fields.next().unwrap_or("");
-        let deleted = fields.next().unwrap_or("");
-        if fields.next().is_none() {
-            continue; // not a numstat row (no path field)
+    let mut present: Vec<&[u8]> = Vec::new();
+    let mut tokens = out.split(|b| *b == 0);
+    while let Some(token) = tokens.next() {
+        if token.starts_with(b":") {
+            // `:<modes and ids> <status>\0path\0`, or for a rename or copy `... R100\0old\0new\0`.
+            let status = token.rsplit(|b| *b == b' ').next().unwrap_or_default();
+            if matches!(status.first(), Some(b'R' | b'C')) {
+                tokens.next();
+            }
+            let path = tokens.next().unwrap_or_default();
+            if status != b"D" {
+                present.push(path);
+            }
+            continue;
         }
+        // `a\tb\tpath\0`, or for a rename or copy `a\tb\t\0old\0new\0`.
+        let mut fields = token.splitn(3, |b| *b == b'\t');
+        let (Some(added), Some(deleted), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            tokens.next();
+            tokens.next();
+        }
+        let count = |field: &[u8]| -> usize {
+            std::str::from_utf8(field)
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
         files += 1;
-        insertions += added.parse::<usize>().unwrap_or(0);
-        deletions += deleted.parse::<usize>().unwrap_or(0);
+        insertions += count(added);
+        deletions += count(deleted);
+    }
+    if reads_worktree(spec) && !present.is_empty() {
+        refuse_links(root, &present, limits)?;
     }
     Ok((files, insertions, deletions))
+}
+
+/// An error if any of `paths`, relative to the top of `root`'s working tree, passes through a link.
+fn refuse_links(root: &Path, paths: &[&[u8]], limits: &Limits) -> Result<(), EvidenceError> {
+    let top = match pinned(root) {
+        Some(layout) => layout.work_tree,
+        None => show_toplevel(root, limits)?,
+    };
+    let mut links = Links::below(&top);
+    for path in paths {
+        let shown = String::from_utf8_lossy(path);
+        let unchecked = |why: String| {
+            EvidenceError::new(
+                "link_forbidden",
+                format!(
+                    "the diff was withheld: could not check whether '{}' is reached through a \
+                     junction or symlink: {why}",
+                    shown.escape_debug()
+                ),
+            )
+        };
+        let path = std::str::from_utf8(path).map_err(|e| unchecked(e.to_string()))?;
+        if let Some(link) = links.above(path).map_err(|e| unchecked(e.to_string()))? {
+            return Err(EvidenceError::new(
+                "link_forbidden",
+                format!(
+                    "the diff was withheld: '{}' is a junction or symlink, so the changed file '{}' is \
+                     not the checkout's own and may be outside it. The user can replace the link with a \
+                     real directory; until then, a diff limited by `path` to files elsewhere still works",
+                    link.escape_debug(),
+                    shown.escape_debug()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The `-c` pairs re-applying [`Staging`]: a resolved `core.autocrlf`, and this binary as the LFS
@@ -804,7 +949,6 @@ fn staging_overrides(
     // Only a working-tree diff (a single endpoint, no `--cached`) reads files through a filter; an
     // index or commit-to-commit diff compares stored objects. Those need no driver enumeration and
     // are never refused for one (review f2 on #156) -- the converged-hook binding is one.
-    let reads_worktree = spec.len() == 1 && spec[0] != "--cached";
     if let Some(value) = staging.autocrlf {
         args.extend(["-c".to_string(), value.config_override().to_string()]);
     }
@@ -816,7 +960,7 @@ fn staging_overrides(
             format!("filter.{driver}.required=false"),
         ]);
     };
-    let drivers = if reads_worktree {
+    let drivers = if reads_worktree(spec) {
         isolated_filter_drivers(root, limits, cancel, received_at)?
     } else {
         Vec::new()
@@ -3025,6 +3169,73 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let result = history(&root, "", "", &Limits::default(), &cancel, Instant::now());
         assert!(result.is_err());
+    }
+
+    /// `numstat` for a working-tree diff of `root` against HEAD.
+    fn worktree_counts(root: &Path) -> Result<(usize, usize, usize), EvidenceError> {
+        let (limits, cancel) = (Limits::default(), AtomicBool::new(false));
+        let staging = Staging::default();
+        numstat(
+            root,
+            &["HEAD"],
+            "",
+            staging,
+            &limits,
+            &cancel,
+            Instant::now(),
+        )
+    }
+
+    /// The counts come from one listing of changes and line counts, in which a rename has a different
+    /// shape. Only its new name is a file in the working tree.
+    #[test]
+    fn changes_are_counted_and_checked_for_links() {
+        let Some((_dir, r, other)) = layout_fixture("numstat-links") else {
+            return;
+        };
+        for sub in ["a/deep", "gone", "moved"] {
+            std::fs::create_dir_all(r.join(sub)).unwrap();
+        }
+        let long = "one\ntwo\nthree\nfour\nfive\nsix\n";
+        std::fs::write(r.join("a/deep/f.txt"), "f\n").unwrap();
+        std::fs::write(r.join("gone/g.txt"), "g\n").unwrap();
+        std::fs::write(r.join("moved/m.txt"), long).unwrap();
+        std::fs::write(r.join("bin"), [0u8, 1, 2]).unwrap();
+        sh(&r, &["add", "-A"]);
+        sh(&r, &["commit", "-qm", "more"]);
+        assert_eq!(worktree_counts(&r).unwrap(), (0, 0, 0));
+
+        std::fs::write(r.join("bin"), [0u8, 3]).unwrap();
+        std::fs::write(r.join("a/deep/f.txt"), "f\nmore\n").unwrap();
+        std::fs::remove_dir_all(r.join("gone")).unwrap();
+        std::fs::remove_dir_all(r.join("moved")).unwrap();
+        std::fs::create_dir(r.join("new")).unwrap();
+        std::fs::write(r.join("new/m.txt"), format!("{long}seven\n")).unwrap();
+        sh(&r, &["add", "-N", "new/m.txt"]);
+        // `bin`, `f.txt` +1, `g.txt` -1, and the rename +1.
+        assert_eq!(worktree_counts(&r).unwrap(), (4, 2, 1));
+
+        // A link where only deleted files were hides nothing and shows nothing.
+        junction(&r.join("gone"), &other);
+        assert_eq!(worktree_counts(&r).unwrap(), (4, 2, 1));
+
+        // The new name of a rename, and a link higher up than the file's own directory. The
+        // repository's configuration cannot change what the paths are relative to.
+        let elsewhere = other.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::rename(r.join("new"), elsewhere.join("new")).unwrap();
+        junction(&r.join("new"), &elsewhere.join("new"));
+        assert!(worktree_counts(&r).unwrap_err().message.contains("'new'"));
+        std::fs::remove_dir(r.join("new")).unwrap();
+        std::fs::rename(r.join("a"), elsewhere.join("a")).unwrap();
+        junction(&r.join("a"), &elsewhere.join("a"));
+        sh(&r, &["config", "diff.relative", "true"]);
+        std::fs::create_dir(r.join("below")).unwrap();
+        for root in [r.clone(), r.join("below")] {
+            let refused = worktree_counts(&root).unwrap_err();
+            assert_eq!(refused.code, "link_forbidden");
+            assert!(refused.message.contains("'a'"), "{}", refused.message);
+        }
     }
 
     // ---- issue #218: git metadata must not resolve outside the served root ----

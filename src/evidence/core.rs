@@ -3596,6 +3596,7 @@ fn compose_resolved(
     }
     let spec_refs: Vec<&str> = spec.iter().map(String::as_str).collect();
     let tracked = super::git::diff(root, &spec_refs, path, staging, limits, cancel, received_at)?;
+    // Also refuses the diff just made if a changed file was read through a junction.
     let (files, insertions, deletions) =
         super::git::numstat(root, &spec_refs, path, staging, limits, cancel, received_at)?;
 
@@ -3647,9 +3648,30 @@ fn compose_resolved(
                 .collect()
         };
         complete = listing_complete;
+        // Git lists what is behind a junction as though it were here. Name the link instead: even the
+        // names of the files there can be from outside the checkout.
+        let mut links = super::git::Links::below(root);
+        let mut linked = std::collections::BTreeSet::new();
+        let paths: Vec<String> = paths
+            .into_iter()
+            .filter(|p| match links.above(p) {
+                Ok(Some(link)) => {
+                    linked.insert(link);
+                    false
+                }
+                // Left for the read below to refuse.
+                Ok(None) | Err(_) => true,
+            })
+            .collect();
         untracked_files = paths.len();
-        if !paths.is_empty() {
+        if !paths.is_empty() || !linked.is_empty() {
             out.push_str("\n\n# untracked (new) files\n");
+        }
+        for link in &linked {
+            complete = false;
+            out.push_str(&format!(
+                "\n=== {link} (a junction or symlink, not followed) ===\n"
+            ));
         }
         for p in &paths {
             match read_untracked(root, p, limits) {
@@ -5621,6 +5643,68 @@ mod tests {
         );
         assert_eq!(served, compose(&DiffEndpoint::Commit(head), ""));
         assert!(!compose(&DiffEndpoint::Worktree, "keep.txt").contains("assume-unchanged"));
+    }
+
+    /// Git follows a junction that took a tracked directory's place, so the diff would hold files from
+    /// outside the checkout. It is refused, but only where such a file is part of it.
+    #[test]
+    fn a_diff_never_shows_files_behind_a_junction() {
+        let Some((dir, base, head)) = binding_repo("diff-junction", &[], "\n") else {
+            eprintln!("skipping: git unavailable");
+            return;
+        };
+        let root = dir.as_path();
+        let outside = temp_dir("diff-junction-outside");
+        fs::write(outside.as_path().join("lib.rs"), "OUTSIDE CONTENT\n").unwrap();
+        fs::write(outside.as_path().join("private-name.txt"), "OUTSIDE\n").unwrap();
+        let compose = |head: &DiffEndpoint, path: &str| {
+            compose_resolved(
+                root,
+                base.clone(),
+                SOURCE.to_string(),
+                head,
+                path,
+                Staging::default(),
+                None,
+                &Limits::default(),
+                &AtomicBool::new(false),
+                Instant::now(),
+            )
+            .map(|d| (d.text, d.complete))
+        };
+        let clean = compose(&DiffEndpoint::Worktree, "").unwrap();
+        assert!(clean.1);
+
+        // An untracked one is named, and nothing behind it is.
+        assert!(junction(&root.join("loose"), outside.as_path()));
+        let (text, complete) = compose(&DiffEndpoint::Worktree, "").unwrap();
+        assert!(
+            text.contains("=== loose (a junction or symlink, not followed) ==="),
+            "{text}"
+        );
+        assert!(
+            !text.contains("OUTSIDE") && !text.contains("private-name"),
+            "{text}"
+        );
+        assert!(!complete);
+        fs::remove_dir(root.join("loose")).unwrap();
+
+        fs::remove_dir_all(root.join("src")).unwrap();
+        assert!(junction(&root.join("src"), outside.as_path()));
+        // The premise: Git itself does show the outside file.
+        let raw = git_out(root, &[], &["diff", &base]).unwrap();
+        assert!(raw.contains("OUTSIDE CONTENT"), "{raw}");
+        for path in ["", "src", "src/lib.rs"] {
+            let refused = compose(&DiffEndpoint::Worktree, path).unwrap_err();
+            assert_eq!(refused.code, "link_forbidden", "{path}");
+            assert!(refused.message.contains("'src'"), "{}", refused.message);
+        }
+        // What does not read through it still works.
+        let (text, _) = compose(&DiffEndpoint::Worktree, "keep.txt").unwrap();
+        assert!(text.contains("TWO"), "{text}");
+        for head in [DiffEndpoint::Index, DiffEndpoint::Commit(head)] {
+            assert_eq!(compose(&head, "").unwrap().0, clean.0);
+        }
     }
 
     #[test]

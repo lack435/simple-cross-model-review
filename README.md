@@ -238,7 +238,10 @@ diff says so when the repository has submodules. Git also leaves out edits to tr
 marks `assume-unchanged` or `skip-worktree`; the diff names those files (issue #235). In a sparse
 checkout, files that were not checked out are not named, and a `skip-worktree` file that is on disk is
 compared like any other, unless the repository sets `sparse.expectFilesOutsideOfPatterns`, which has
-them all named; that needs Git 2.36 or newer. Not refreshing the index means files whose timestamps
+them all named; that needs Git 2.36 or newer. Git also follows a directory
+junction that has taken a tracked directory's place, which would show the reviewer files from outside
+the checkout: a diff in which a changed file is reached that way is refused with `link_forbidden`, and
+an untracked junction is named but not followed. Not refreshing the index means files whose timestamps
 changed but whose content did not are compared again on every diff (about 2 s for 10,000 files); if
 diffs are slow after a copy or a restore, run `git status` once in the checkout. Because system config is disabled, the
 server sets one value back itself: Git for Windows' read-side `core.fscache=true` (issue #226), which keeps large working trees
