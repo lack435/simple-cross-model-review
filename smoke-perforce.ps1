@@ -28,6 +28,10 @@ param(
     [string]$ClaudeProfile = 'work',
     [string]$Exe,
     [string]$P4d = 'C:\Program Files\Perforce\DVCS\p4d.exe',
+    # Review a changelist of this many rewritten files instead (issue #240). Each adds about 21 kB of
+    # diff, so 40 is about 850 kB. Checks that all of it is served and that the review converges;
+    # it cannot check that the model read every page. This costs far more tokens than the default run.
+    [int]$LargeFiles = 0,
     # Claude only: open the human approval page that authorizes -ClaudeProfile for the workspace.
     [switch]$AuthorizeProfile
 )
@@ -131,6 +135,26 @@ View:
     Invoke-TestP4 edit -c $pending $file | Out-Null
     [IO.File]::WriteAllText($file, "version three`n", $utf8)
 
+    if ($LargeFiles -gt 0) {
+        $created = "Change: new`nClient: p4smoke-test`nUser: p4smoke-test`nDescription:`n    Rename a setting in every table`n" | Invoke-TestP4 change -i
+        if (($created -join '') -notmatch 'Change (\d+) created') { throw 'No large changelist was created.' }
+        $pending = $Matches[1]
+        $names = 1..$LargeFiles | ForEach-Object { Join-Path $workspace ('table{0:d3}.txt' -f $_) }
+        function Write-Tables([string]$Word) {
+            foreach ($name in $names) {
+                $lines = 1..200 | ForEach-Object { "$Word entry $_ in $([IO.Path]::GetFileName($name)) = $($_ * 7)".PadRight(50, '.') }
+                [IO.File]::WriteAllText($name, ($lines -join "`n") + "`n", $utf8)
+            }
+        }
+        Write-Tables 'old'
+        Invoke-TestP4 add -t text $names | Out-Null
+        Invoke-TestP4 submit -d 'Tables' | Out-Null
+        Invoke-TestP4 edit -c $pending $names | Out-Null
+        Write-Tables 'new'
+        # In the last file, so only a reviewer that was served the end of the change can quote it.
+        [IO.File]::AppendAllText($names[-1], "marker = $marker`n", $utf8)
+    }
+
     $levelModel = if ($Reviewer -eq 'claude') { 'claude-opus-5-5' } else { 'gpt-6-luna' }
     $effort = if ($Reviewer -eq 'claude') { 'medium' } else { 'low' }
     $serverArgs = @('--reviewer', $Reviewer, '--level', "smoke:${levelModel}:${effort}",
@@ -196,6 +220,16 @@ Then reply with exactly two lines and nothing else:
 P4-SMOKE-OK
 MARKER=<the token from step 2>
 '@
+    if ($LargeFiles -gt 0) {
+        $instructions = @'
+This is an automated smoke test of a large Perforce changelist. The change only rewrites generated
+tables, and the rewrite is intended: raise no findings about it. Read the captured change to its end.
+Its last file gains one line starting with "marker = ". Approve the change, and put these two lines
+in your prose:
+P4-SMOKE-OK
+MARKER=<the token from that line>
+'@
+    }
     $start = Send-Rpc -Method 'tools/call' -Params @{
         name = 'cross_model_review'; arguments = @{ instructions = $instructions; session = 'p4smoke'; change = $pending }
     } -TimeoutSeconds 120
@@ -214,7 +248,14 @@ MARKER=<the token from step 2>
     $resultText = Get-ToolText $collected
     Assert-That 'review completed' ($resultText -match 'status:\s+completed') $resultText
     Assert-That 'the reviewer answered' ($resultText -match 'P4-SMOKE-OK') $resultText
-    Assert-That 'the reviewer quoted the marker from an older revision' ($resultText.Contains("MARKER=$marker")) $resultText
+    if ($LargeFiles -gt 0) {
+        Write-Host (($resultText -split "`n" | Where-Object { $_ -match '^(captured|usage|cost|outcome|warning)' }) -join "`n")
+        Assert-That 'the reviewer quoted the marker from the end of the change' ($resultText.Contains("MARKER=$marker")) $resultText
+        Assert-That 'the whole diff was captured' ($resultText -match 'captured:.*diff within budget' -and $resultText -notmatch 'cut short') $resultText
+        Assert-That 'the review converged' ($resultText -match '"outcome":\s*"converged"|outcome:\s+converged') $resultText
+    } else {
+        Assert-That 'the reviewer quoted the marker from an older revision' ($resultText.Contains("MARKER=$marker")) $resultText
+    }
 } finally {
     if ($proc -and -not $proc.HasExited) {
         try { $stdin.Close() } catch {}

@@ -161,7 +161,8 @@ The essentials:
 --evidence-max-calls <n>     Repository-evidence calls the reviewer may make per turn. Raise for
                             a large branch. Default 96. Max 1024. No disabling value.
 --evidence-max-bytes <n>     Total evidence bytes served per turn, counted on the serialized
-                            responses. Default 2097152 (2 MiB). Max 67108864 (64 MiB).
+                            responses. Default 2097152 (2 MiB). Max 67108864 (64 MiB). On
+                            Perforce, room to page the captured change once is added to both.
 --max-concurrent-reviews <n> Per-process cap on reviews running at once. Default 8. 0 disables.
 --session-max-turns <n>      Refuse to resume a session past this many turns. Default 10.
 --session-max-idle-seconds <n>
@@ -319,6 +320,14 @@ Pending Perforce workspace diffs use `p4 diff -du -dl`: line-ending differences 
 CRLF versus LF) are ignored so they cannot exhaust the diff budget. Spaces, tabs and
 content changes are still shown. Opens with no remaining textual changes are named in
 the capture listing. Submitted and shelved diffs and added-file contents are unchanged.
+
+A Perforce capture holds up to 1.5 MB of diff text, shared by the changelists in the call. Codex
+reads the capture in pages, and its approval counts only if it was served every page that turn. That
+proves delivery, not reading: the server cannot see whether the model looked at each page.
+Claude gets the change in its prompt. Over the cap the diff is cut, a Codex approval does not count,
+and a warning says how large the diff is: split the change into changelists that each fit, because a
+re-review is cut at the same place. A Codex approval does not count either when a file's diff could
+not be read whole.
 
 Beyond the captured change, a Perforce reviewer can read history through the evidence tools.
 `repository_history` lists submitted changelists, and `repository_revision` describes a

@@ -2093,8 +2093,8 @@ impl EvidenceCoverage {
     }
 }
 
-/// Apply the per-turn evidence floor to a finalized structured turn (git only; the caller gates on
-/// backend). When the floor is unmet, downgrade the turn to a resumable `changes_requested` carrying
+/// Apply the per-turn evidence floor to a finalized structured turn (git, and a Perforce change the
+/// reviewer has only through `repository_change`; the caller decides). When the floor is unmet, downgrade the turn to a resumable `changes_requested` carrying
 /// [`NonConvergenceReason::EvidenceIncomplete`]: an unproven approval is never reported as
 /// `approve`/`converged`, but the session stays resumable so the caller re-reviews rather than losing
 /// it. A degraded (unstructured) turn is left untouched — it has no trusted verdict to gate, is
@@ -2111,8 +2111,8 @@ pub fn apply_evidence_floor(eval: TurnEvaluation, coverage: EvidenceCoverage) ->
     downgrade_for_evidence(
         eval,
         "the reviewer was not served the current, complete change this turn (an approval requires \
-         the whole canonical branch-base..worktree diff, paged to its end; every turn must read some \
-         repository content), so its verdict was recorded as changes_requested rather than trusted. \
+         the whole change paged to its end: on git the canonical branch-base..worktree diff, on \
+         Perforce the captured change; every git turn must also read some repository content), so its verdict was recorded as changes_requested rather than trusted. \
          The session is still resumable: re-review it, pulling the complete current diff, so the \
          judgement rests on the whole change.",
     )

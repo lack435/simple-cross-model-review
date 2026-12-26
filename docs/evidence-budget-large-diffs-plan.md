@@ -139,7 +139,11 @@ the outer object is built later still, so that is an API refactor threading requ
 through the paging layer to recover a fraction of a percent of a 256 KiB budget. The constant is
 checkable, and a test on the bytes actually written is what proves it either way.
 
-**Do not reuse `page_bytes_ceiling` for Codex to get this effect.** That field also bounds
+*(Superseded by issue #240, this recommendation and the page counts below: codex-cli 0.180.0 cuts a
+tool result to about 41,000 characters before its model sees it, so `page_bytes_ceiling` is now 32 KiB
+for Codex. The extra calls are accepted, because a larger page loses its middle.)*
+
+~~**Do not reuse `page_bytes_ceiling` for Codex to get this effect.**~~ That field also bounds
 `repository_read` windows (`src/evidence/core.rs:1027`, `1047`), so setting it for Codex would
 shrink Codex's *reads* and cost more calls — the opposite of the goal. Both review rounds
 confirmed this reading and that a separate envelope-aware bound is the right mechanism.

@@ -1401,7 +1401,7 @@ impl Core {
     /// #114), so an escape-heavy diff (quotes, backslashes, control bytes) must be paged against its
     /// encoded size, not its byte length. The request is never rejected — a large `limit_bytes` is
     /// just served in more, smaller slices, each with a continuation cursor. Bundles without a
-    /// ceiling (Codex) are bounded only by the requested limit.
+    /// ceiling are bounded only by the requested limit.
     fn page_end(&self, text: &str, start: usize, limit: usize) -> usize {
         let hard = utf8_end(text, start.saturating_add(limit).min(text.len()));
         let hard = match self.bundle.page_bytes_ceiling {
@@ -2186,6 +2186,26 @@ impl Core {
         } else {
             None
         };
+        // The change is fixed for the turn and a cursor is only ever minted by the page before it,
+        // so reaching the end means every page of the walk was served, which an approval needs from a
+        // reviewer whose only copy of a Perforce change is this tool (issue #240). Served, not read:
+        // Codex can fetch pages in a script and print only part of them, which nothing here can see,
+        // and codex-cli 0.180.0 has no setting that stops it. `repository_diff` has the same limit.
+        // Never on git, where the change is `repository_diff` and this text is not it.
+        if cursor.is_none() && self.bundle.vcs == VcsKind::Perforce && self.bundle.change.is_some()
+        {
+            let op = format!(
+                "{}-change-{}-{}",
+                self.bundle.nonce, self.launch, self.calls
+            );
+            self.stage().serve_record = Some(json!({
+                "op": op,
+                "canonical": true,
+                "complete": true,
+                "terminal": true,
+                "digest": "captured-change",
+            }));
+        }
         Ok(json!({
             "label": self.bundle.change_label,
             "content": content,
@@ -3184,7 +3204,7 @@ fn json_escaped_char_len(c: char) -> usize {
 }
 
 /// Encoded byte length of `s` as a JSON string body (no surrounding quotes).
-fn json_escaped_len(s: &str) -> usize {
+pub(super) fn json_escaped_len(s: &str) -> usize {
     s.chars().map(json_escaped_char_len).sum()
 }
 
