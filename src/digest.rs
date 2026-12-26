@@ -266,8 +266,8 @@ mod tests {
 
     #[test]
     fn a_larger_input_hashes_without_error() {
-        // 400 KB is the diff cap; make sure a realistically large unit still digests.
-        let big = vec![b'x'; 400_000];
+        // The diff cap is the largest one unit can be.
+        let big = vec![b'x'; crate::vcs::MAX_DIFF_BYTES];
         assert!(sha256(&big).is_some());
     }
 }

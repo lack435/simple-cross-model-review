@@ -143,7 +143,8 @@ suggestion. We eat our own dog food: the merge gate for cross-review is cross-re
   not accepted" and names what fell short: read it, retry with `fresh: true`, and do not submit the
   changelist to get past it. A Perforce review of a partial capture that simply read nothing gets the
   same one in-turn ask and the same resumable `evidence_incomplete`, so re-review that on the same
-  session too.
+  session too. So does a Codex approval of a Perforce change that was not paged to its end through
+  `repository_change`.
 - Summarise the outcome for the user: what the reviewer flagged, what changed in response,
   and what is still disputed. Keep findings the reviewer has confirmed resolved separate
   from ones you argued against — they are not the same claim.

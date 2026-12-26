@@ -73,7 +73,7 @@ View:
     $utf8 = [Text.UTF8Encoding]::new($false)
     # Use a Unix-rendered client on Windows: this client version already tolerates LF in
     # a win/local client, but the inverse mismatch reliably exercises the same defect.
-    $large = ((1..12000 | ForEach-Object { "unchanged line $_ padding to exceed the capture budget" }) -join "`n") + "`n"
+    $large = ((1..14000 | ForEach-Object { "unchanged line $_ padding to exceed the capture budget" }) -join "`n") + "`n"
     [IO.File]::WriteAllText((Join-Path $workspace 'a-eol-only.txt'), $large, $utf8)
     [IO.File]::WriteAllText((Join-Path $workspace 'b-mixed.txt'), $large + "semantic-before`n", $utf8)
     [IO.File]::WriteAllText((Join-Path $workspace 'c-whitespace.txt'), "space change`ntab change`n", $utf8)
@@ -97,8 +97,8 @@ Description:
     [IO.File]::WriteAllText((Join-Path $workspace 'c-whitespace.txt'), "space  change`r`ntab`tchange`r`n", $utf8)
 
     $raw = (Invoke-TestP4 diff -du "$workspace\a-eol-only.txt") -join "`n"
-    if ($raw.Length -lt 400000) { throw "Fixture did not reproduce the whole-file diff ($($raw.Length) bytes): $($raw.Substring(0, [Math]::Min(500, $raw.Length)))" }
-    Write-Host "Unfiltered EOL-only diff: $($raw.Length) characters (over the 400 kB cap)."
+    if ($raw.Length -lt 1500000) { throw "Fixture did not reproduce the whole-file diff ($($raw.Length) bytes): $($raw.Substring(0, [Math]::Min(500, $raw.Length)))" }
+    Write-Host "Unfiltered EOL-only diff: $($raw.Length) characters (over the 1.5 MB cap)."
     # Exercise the actual capture, including its shared budget and no-op listing, rather
     # than merely proving that a hand-written p4 command supports the desired flags.
     Push-Location $PSScriptRoot

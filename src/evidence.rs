@@ -44,16 +44,27 @@ pub const SCHEMA_VERSION: u32 = 3;
 /// `EVIDENCE_UNAVAILABLE` (issue #114). The bound is on the *encoded* content the client actually
 /// receives, not the raw text, so an escape-heavy diff cannot slip past it. It governs the text
 /// pages (`repository_diff`/`repository_change`/`repository_revision`) and the `repository_read`
-/// window. Codex imposes no such cap and is served at the full request. Set well under the observed
+/// window. Codex has its own, larger ceiling. Set well under the observed
 /// boundary (~45 KiB encoded) to leave margin for the surrounding response envelope.
 pub const CLAUDE_PAGE_BYTES_CEILING: u32 = 24 * 1024;
+/// The same ceiling for Codex, which cuts the middle out of a tool result before its model sees it.
+/// Observed on codex-cli 0.180.0: a 192 KiB page reached the model as about 41,000 characters around
+/// `...N tokens truncated...`, while the serve record said the page was served, so an approval could
+/// rest on a change the model mostly never saw (issue #240). Under that size with room for the
+/// envelope the model prints with the page.
+pub const CODEX_PAGE_BYTES_CEILING: u32 = 32 * 1024;
 /// The MCP client-side per-`tools/call` ceiling we hand Codex (`tool_timeout_sec`). This is the
 /// single source of truth for that ceiling: the reviewer config (`src/reviewer/codex.rs`) emits
 /// it, and the evidence read watchdog (`src/evidence/core.rs`) derives its budget from it with a
 /// compile-time margin, so the two can never drift into inversion (issue #61, finding f4).
 pub const CODEX_TOOL_TIMEOUT_SECS: u64 = 30;
 const PROTOCOL: &str = "2025-06-18";
-const MAX_BUNDLE_BYTES: u64 = 2 * 1024 * 1024;
+/// Largest captured change a bundle carries. A Perforce capture's own caps allow about 2.1 MB of
+/// diff, added-file and generated text; the rest is for its file listings, which are not capped (20
+/// changelists of 1,000 files are roughly 4-8 MB).
+const MAX_CHANGE_BYTES: usize = 16 * 1024 * 1024;
+/// The bundle file is JSON, so this leaves room for escaping the change.
+const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_BUNDLE_FILES: usize = 256;
 const STALE_BUNDLE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -181,8 +192,8 @@ impl Default for Limits {
             // in as few calls as the transport allows. This used to be 48 KiB, which cost a 416 KB
             // diff nine pages instead of three — and every re-walk of it nine more (issue #197).
             // Safe because `Core::page_end` now bounds a page by the serialized envelope, so the
-            // raised default cannot push a page past `max_response_bytes`; a Claude reviewer is
-            // unaffected either way, since `CLAUDE_PAGE_BYTES_CEILING` still binds first.
+            // raised default cannot push a page past `max_response_bytes`. Both reviewers' page
+            // ceilings (`CLAUDE_PAGE_BYTES_CEILING`, `CODEX_PAGE_BYTES_CEILING`) bind first.
             default_change_bytes: 192 * 1024,
             max_history: 200,
             default_history: 40,
@@ -192,6 +203,28 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Add one full `repository_change` walk of `change` to the turn's budget (issue #240), so
+    /// reading the change under review never uses up what the reviewer has for reading around it.
+    /// One walk at the default page size: a reviewer that asks for smaller pages, or walks twice,
+    /// spends its own budget on the difference.
+    fn make_room_for(&mut self, change: &str, page_bytes_ceiling: Option<u32>) {
+        let encoded = core::json_escaped_len(change) as u64;
+        let envelope = core::ENVELOPE_RESERVE as u64;
+        let page = u64::from(self.max_response_bytes)
+            .saturating_sub(envelope)
+            .min(page_bytes_ceiling.map_or(u64::MAX, u64::from))
+            .max(1);
+        // A page ends at whichever comes first, its raw or its encoded bound, so the sum of the two
+        // counts is never too few.
+        let pages = encoded / page + change.len() as u64 / u64::from(self.default_change_bytes) + 1;
+        self.max_calls = self
+            .max_calls
+            .saturating_add(u32::try_from(pages).unwrap_or(u32::MAX));
+        self.max_total_bytes = self
+            .max_total_bytes
+            .saturating_add(encoded + pages * envelope);
+    }
+
     /// Crate-visible so the flag parsing can be tested against the invariant it has to respect:
     /// no accepted `--evidence-max-*` pair may produce limits the evidence server would reject
     /// when it reads its bundle (issue #197).
@@ -376,8 +409,8 @@ pub struct Bundle {
     pub initial_stamp: Drift,
     /// Ceiling on the JSON-escaped bytes served per page, independent of `limits.max_change_bytes`
     /// (which still bounds what the reviewer may *request*). `Some` for a reviewer whose MCP client
-    /// caps tool-result size (Claude Code): pages are sliced so no single *serialized* response is
-    /// truncated or diverted client-side (issue #114). `None` (Codex) serves the full request.
+    /// caps tool-result size (both of them): pages are sliced so no single *serialized* response is
+    /// truncated or diverted client-side (issues #114, #240). `None` serves the full request.
     /// Defaulted so a bundle written without it still decodes; the writer and reader are one binary
     /// version within one process tree, so there is no cross-version bundle to migrate.
     #[serde(default)]
@@ -454,9 +487,12 @@ impl Bundle {
         status_summary: String,
         change: Option<String>,
         page_bytes_ceiling: Option<u32>,
-        limits: Limits,
+        mut limits: Limits,
     ) -> Result<Self, EvidenceError> {
         validate_nonce(nonce)?;
+        if let Some(change) = &change {
+            limits.make_room_for(change, page_bytes_ceiling);
+        }
         let canonical = fs::canonicalize(root).map_err(|e| {
             EvidenceError::new("invalid_root", format!("cannot canonicalize root: {e}"))
         })?;
@@ -530,7 +566,11 @@ impl Bundle {
                 "bundle strings are missing or too long",
             ));
         }
-        if self.change.as_ref().is_some_and(|c| c.len() > 1024 * 1024) {
+        if self
+            .change
+            .as_ref()
+            .is_some_and(|c| c.len() > MAX_CHANGE_BYTES)
+        {
             return Err(EvidenceError::new(
                 "invalid_bundle",
                 "captured change exceeds bundle cap",
@@ -2053,6 +2093,74 @@ mod tests {
         state.close_transport(&cancel);
         assert!(!state.finish(&cancel));
         assert!(cancel.load(Ordering::Acquire));
+    }
+
+    /// Issue #240: a capture at its caps fits the bundle file, and paging all of it leaves the whole
+    /// configured budget for everything else, at both page sizes.
+    #[test]
+    fn the_largest_capture_can_be_paged_whole_without_spending_the_configured_budget() {
+        let dir = temp_dir("evidence-large-change");
+        // The diff cap plus the added-file and generated text, with the escapes a real diff has.
+        let line = "+\tlet s = \"some \\\\ path\";\n";
+        let size = crate::vcs::MAX_DIFF_BYTES + 700_000;
+        let change = line.repeat(size / line.len());
+        for ceiling in [CODEX_PAGE_BYTES_CEILING, CLAUDE_PAGE_BYTES_CEILING].map(Some) {
+            let bundle = Bundle::create(
+                dir.as_path(),
+                crate::config::Vcs::Perforce,
+                "nonce-1",
+                "43650".into(),
+                "captured".into(),
+                Some(change.clone()),
+                ceiling,
+                Limits::default(),
+            )
+            .unwrap();
+            let file = dir.as_path().join("nonce-1-evidence.json");
+            fs::write(&file, serde_json::to_vec(&bundle).unwrap()).unwrap();
+            let bundle = read_bundle(&file, "nonce-1").unwrap();
+            let limits = bundle.limits.clone();
+
+            let record = dir
+                .as_path()
+                .join(format!("{}-rec.jsonl", ceiling.unwrap_or(0)));
+            let mut core = core::Core::new(bundle).unwrap();
+            core.set_serve_record(record.clone());
+            let (mut text, mut calls, mut bytes) = (String::new(), 0, 0);
+            let mut args = json!({});
+            loop {
+                assert!(!record.exists(), "nothing is recorded before the last page");
+                let page = core.call("repository_change", &args).unwrap();
+                core.commit_pending();
+                calls += 1;
+                bytes += serde_json::to_vec(&page).unwrap().len() as u64;
+                text.push_str(page["content"].as_str().unwrap());
+                match page["cursor"].as_str() {
+                    Some(cursor) => args = json!({ "cursor": cursor }),
+                    None => break,
+                }
+            }
+            assert!(text == change, "every byte arrives");
+            assert!(limits.max_calls - calls >= Limits::default().max_calls);
+            assert!(limits.max_total_bytes - bytes >= Limits::default().max_total_bytes);
+            let recorded = fs::read_to_string(&record).unwrap();
+            assert_eq!(recorded.lines().count(), 1, "{recorded}");
+            assert!(recorded.contains("\"terminal\":true"), "{recorded}");
+        }
+    }
+
+    /// On git the change is `repository_diff`, so this tool must never leave a record that could
+    /// clear the approval floor.
+    #[test]
+    fn repository_change_on_a_git_bundle_records_nothing() {
+        let dir = temp_dir("evidence-git-change");
+        let mut core = core::Core::new(bundle(dir.as_path())).unwrap();
+        let record = dir.as_path().join("rec.jsonl");
+        core.set_serve_record(record.clone());
+        let page = core.call("repository_change", &json!({})).unwrap();
+        core.commit_pending();
+        assert_eq!(page["complete"], true);
+        assert!(!record.exists());
     }
 
     #[test]

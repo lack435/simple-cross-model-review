@@ -36,7 +36,8 @@ to the caller in every review response").
   bug** — the baseline gate drops only on `diff.truncated`, so an incomplete diff could seed a
   baseline and permanently drop a prefix; the gate widens to `diff_incomplete` (diff-only, not the
   other gaps). (b) The `diff:` **token** is redefined as one precise byte-budget fact for both
-  backends (`diff within budget` / `diff truncated at 400 KB`), so it can never contradict the
+  backends (`diff within budget` / `diff truncated at 400 KB`; the cap is 1.5 MB since issue #240),
+  so it can never contradict the
   `partial` verdict; stream shortfalls are carried by the count floor, the verdict, and a warning.
   (c) The Perforce `evidence_units` **floor** now also fires on `skipped > 0`. Changes tagged
   *(r4)* below.
@@ -426,7 +427,7 @@ stream does not falsely qualify a count drawn from another:
 ```
 … — 12 files, +487/-89, 0 untracked — diff within budget — complete
 … — 12 files, +487/-89, 3 untracked — diff within budget — partial (see warnings below)
-… — at least 40 files, +90000/-1200, 0 untracked — diff truncated at 400 KB (counts are a floor) — partial (see warnings below)
+… — at least 40 files, +90000/-1200, 0 untracked — diff truncated at the 1500 kB cap (counts are a floor) — partial (see warnings below)
 … — at least 12 files, +487/-89, 0 untracked — diff within budget (stream incomplete or lossy; counts are a floor) — partial (see warnings below)
 … — 12 files, +487/-89, at least 2 untracked — diff within budget — partial (untracked listing short; see warnings below)
 … (perforce) — at least 8 evidence units — diff within budget — partial (1 of 3 changelists incomplete; see warnings below)
@@ -434,7 +435,7 @@ stream does not falsely qualify a count drawn from another:
 
 *(r4)* The `diff:` token reports **one precise, unambiguous fact for both backends: whether the
 combined diff hit the byte budget** (`diff_truncated`) — `diff within budget` / `diff truncated at
-400 KB`. It is deliberately *not* an overall diff-wholeness claim, so it can never contradict the
+the 1500 kB cap`. It is deliberately *not* an overall diff-wholeness claim, so it can never contradict the
 verdict: a Perforce capture whose byte budget held but whose segment diff was short reads `diff
 within budget — partial`, which is exactly right. A *stream* shortfall (git `diff_incomplete`
 without the cap) is carried by three honest signals instead — the count floor ("at least"), the
@@ -566,7 +567,7 @@ a new injection surface.
   *(r5)* the neutral "stream incomplete or lossy" token parenthetical for a `diff_incomplete`
   capture that did not hit the byte cap; the byte-budget `diff:` token in all of `diff within budget
   — complete`, `diff within budget — partial` (a stream/segment shortfall with the byte budget
-  intact — *the* non-contradiction case), and `diff truncated at 400 KB`; zero vs present untracked)
+  intact — *the* non-contradiction case), and `diff truncated at the 1500 kB cap`; zero vs present untracked)
   and Perforce (evidence-unit count as a floor when incomplete; *(r4)* the floor also firing on
   `skipped > 0` with every captured segment complete; `partial` from a skipped *or* an
   incomplete-but-not-skipped changelist, and the `N of M` phrasing); `tag()` stability and bounding,

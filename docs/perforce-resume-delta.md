@@ -219,7 +219,7 @@ Elision requires the unit was shown completely **and** its inventory is complete
 mark a unit or a whole changelist non-elidable / inventory-incomplete (R1-F3, R2-F4, R3-F3,
 R3-F7):
 
-- `MAX_DIFF_BYTES` (400 KB) rendering budget;
+- `MAX_DIFF_BYTES` (400 KB when this was written, 1.5 MB since issue #240) rendering budget;
 - the **8 MiB process-output cap** (`src/reviewer/mod.rs:31`, `:289`), which retains only a
   *prefix* — render the prefix without elision and preserve the incompleteness, do **not**
   claim a full capture that cannot recover the suffix;

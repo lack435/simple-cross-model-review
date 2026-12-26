@@ -4420,6 +4420,14 @@ impl Job {
             Some(s) if s.is_empty() => ("empty", Some(s.summary())),
             Some(s) => ("incomplete", Some(s.summary())),
         });
+        // Some of the diff text itself did not arrive, so no amount of paging shows the whole change.
+        let change_cut = matches!(
+            summary.as_ref(),
+            Some(crate::vcs::CaptureSummary::Perforce {
+                diff_incomplete: true,
+                ..
+            })
+        );
         // The `core.autocrlf` this turn's evidence bundle fixes, kept for the converged-hook binding
         // check so it composes with exactly the setting the served diff was composed with (plan f2).
         let mut turn_autocrlf: Option<crate::evidence::AutoCrlf> = None;
@@ -4462,8 +4470,8 @@ impl Job {
                     // An in-scope Claude reviewer reads evidence through Claude Code's MCP client,
                     // which truncates or diverts a tool result past its output cap; page text tools
                     // in Claude-safe slices so a large repository_diff still reaches the model
-                    // (issue #114). Codex has no such cap and is served at the full limit.
-                    claude_in_scope.then_some(crate::evidence::CLAUDE_PAGE_BYTES_CEILING),
+                    // (issue #114). Codex shortens a long result too, at a larger size.
+                    Some(page_bytes_ceiling(claude_in_scope)),
                     self.cfg.evidence_limits(),
                 )
                 .map_err(|e| errors::evidence_unavailable(e.to_string()))?;
@@ -4645,6 +4653,12 @@ impl Job {
         } else {
             change
         };
+        // A Perforce change Codex has no other copy of, so an approval needs `repository_change` paged
+        // to its end (issue #240). Claude has the change in its prompt.
+        let change_paged_only = self.cfg.vcs == crate::config::Vcs::Perforce
+            && self.spec.reviewer == ReviewerKind::Codex
+            && evidence_setup.is_some()
+            && change.is_some();
         // Carried with the change so it reaches every turn, a resumed one included, and regardless
         // of `--no-preamble`: the gate it describes applies regardless too.
         let noted_change =
@@ -4679,9 +4693,13 @@ impl Job {
                 capabilities,
                 change: prompt_change,
                 resumed_capture_note,
-                resumed_approval_requirement: (resume_id.is_some()
-                    && self.cfg.vcs == crate::config::Vcs::Git)
-                    .then_some(prompt::RESUMED_CANONICAL_DIFF_REMINDER),
+                resumed_approval_requirement: if resume_id.is_none() {
+                    None
+                } else if self.cfg.vcs == crate::config::Vcs::Git {
+                    Some(prompt::RESUMED_CANONICAL_DIFF_REMINDER)
+                } else {
+                    change_paged_only.then_some(prompt::RESUMED_CAPTURED_CHANGE_REMINDER)
+                },
                 // The nonce is this review's id (`rv-<pid>-<counter>`), unique per turn — a static
                 // repository lookalike cannot know it. The prior-findings digest is built from the
                 // loaded ledger in the worker wiring (task: tools.rs worker); `None` renders the
@@ -5071,9 +5089,15 @@ impl Job {
             // approval, so `complete_canonical` is forced false for the floor and the approve
             // downgrades to a resumable re-review rather than converging on an unusable answer. At
             // most one attempt; skipped on cancel and when there is no conversation to resume.
+            //
+            // A Perforce change delivered only through `repository_change` clears the same floor by
+            // being paged to its end (issue #240).
+            let whole_change_gated = change_paged_only
+                || (evidence_setup.is_some() && self.cfg.vcs == crate::config::Vcs::Git);
             let mut evidence_repair_unconfirmed = false;
-            if evidence_setup.is_some()
-                && self.cfg.vcs == crate::config::Vcs::Git
+            if whole_change_gated
+                // A cut diff cannot be served whole, so asking again would only cost another run.
+                && !(change_paged_only && change_cut)
                 && !self.cancel.load(std::sync::atomic::Ordering::SeqCst)
                 // Never launch another resumed reviewer after the block-repair loop already hit an
                 // account refusal (cross-review f1): the account moved mid-turn, the turn is already
@@ -5083,7 +5107,8 @@ impl Job {
             {
                 let agg = read_serve_record_aggregate(&self.cfg, &self.id);
                 let unmet_companions = self.companions_not_served();
-                let looked_at_something = agg.any_diff
+                let looked_at_something = change_paged_only
+                    || agg.any_diff
                     || evidence_health
                         .as_ref()
                         .is_some_and(|h| h.content_call_succeeded);
@@ -5098,14 +5123,19 @@ impl Job {
                     if let Some(target) = repair_target.as_deref() {
                         // Attempted-but-unconfirmed until a structured re-review clears it.
                         evidence_repair_unconfirmed = true;
-                        let evidence_prompt = crate::prompt::evidence_repair(
-                            &self.id,
-                            assessment.prior_digest().as_deref(),
-                            &unmet_companions
-                                .iter()
-                                .map(crate::companion::Companion::server_name)
-                                .collect::<Vec<_>>(),
-                        );
+                        let prior_digest = assessment.prior_digest();
+                        let evidence_prompt = if change_paged_only {
+                            crate::prompt::captured_change_repair(&self.id, prior_digest.as_deref())
+                        } else {
+                            crate::prompt::evidence_repair(
+                                &self.id,
+                                prior_digest.as_deref(),
+                                &unmet_companions
+                                    .iter()
+                                    .map(crate::companion::Companion::server_name)
+                                    .collect::<Vec<_>>(),
+                            )
+                        };
                         *prompt_bytes = prompt_bytes.saturating_add(evidence_prompt.len());
                         match self.run_block_repair(
                             target,
@@ -5296,29 +5326,38 @@ impl Job {
                 crate::findings::Budget::default(),
                 self.cfg.stagnant_session_turns,
             );
-            // Apply the per-turn evidence floor to the finalized turn (git only, reviewer-agnostic).
+            // Apply the per-turn evidence floor to the finalized turn (reviewer-agnostic on git).
             // Keep-requirement: an approval must have been served the whole current canonical diff
             // this turn, and every turn must have read some content. When unmet — after the auto-repair
             // above had its one chance — the turn is downgraded to a resumable `changes_requested`
-            // (EvidenceIncomplete), never accepted as an approval and never hard-failed. Perforce is
-            // excluded (no `repository_diff`). A transport failure or a turn with no conversation to
+            // (EvidenceIncomplete), never accepted as an approval and never hard-failed. On Perforce
+            // it covers only an approval of a change delivered through `repository_change`. A transport failure or a turn with no conversation to
             // repair hard-fails above; any other unread thin capture gets its own floor just below.
-            let turn_eval = if evidence_setup.is_some() && self.cfg.vcs == crate::config::Vcs::Git {
+            let turn_eval = if whole_change_gated {
                 let agg = read_serve_record_aggregate(&self.cfg, &self.id);
                 // Every declared companion repository (issue #167) must clear the same floor as the
                 // working root: its complete canonical diff, served this turn by its own server.
                 let unmet_companions = self.companions_not_served();
-                let looked_at_something = agg.any_diff
+                let looked_at_something = change_paged_only
+                    || agg.any_diff
                     || evidence_health
                         .as_ref()
                         .is_some_and(|h| h.content_call_succeeded);
                 // An unconfirmed repair (attempted, no usable re-review) cannot re-affirm an
                 // approval even if it pulled the diff, so the whole-change proof is withheld.
                 let complete_canonical = whole_change_served(
-                    agg.complete_canonical_terminal,
+                    agg.complete_canonical_terminal && !(change_paged_only && change_cut),
                     &unmet_companions,
                     evidence_repair_unconfirmed,
                 );
+                if change_paged_only && change_cut && turn_eval.envelope.converged {
+                    warnings_from_repair.push(
+                        "the reviewer approved, but some of its diff was not captured whole (the \
+                         other warnings say why), so the approval does not count. If the diff is over \
+                         the size cap, split the change into changelists that each fit."
+                            .to_string(),
+                    );
+                }
                 let floored = crate::findings::apply_evidence_floor(
                     turn_eval,
                     crate::findings::EvidenceCoverage {
@@ -6399,6 +6438,15 @@ fn whole_change_served(
     primary_complete && unserved.is_empty() && !repair_unconfirmed
 }
 
+/// The largest page the reviewer's own CLI passes to its model whole.
+fn page_bytes_ceiling(claude: bool) -> u32 {
+    if claude {
+        crate::evidence::CLAUDE_PAGE_BYTES_CEILING
+    } else {
+        crate::evidence::CODEX_PAGE_BYTES_CEILING
+    }
+}
+
 /// Bind a turn's served change for the converged hook: the working root's `served`, plus each
 /// declared companion's, read from that companion's own serve record (by its nonce) while it still
 /// exists. All or nothing: if any companion has no complete served change, `served` is cleared too,
@@ -6489,7 +6537,7 @@ impl CompanionEvidence {
             label.clone(),
             label,
             None,
-            claude_in_scope.then_some(crate::evidence::CLAUDE_PAGE_BYTES_CEILING),
+            Some(page_bytes_ceiling(claude_in_scope)),
             // Each companion server keeps its own budget, so the configured value is per
             // repository, as `docs/companion-repositories-plan.md` already notes.
             cfg.evidence_limits(),
@@ -11876,6 +11924,20 @@ mod captured_summary_tests {
         // A companion missing, the root missing, or an unconfirmed repair each withhold the proof.
         assert!(!whole_change_served(false, &[], false));
         assert!(!whole_change_served(true, &[], true));
+    }
+
+    /// Issue #240: the record a finished `repository_change` walk leaves clears the floor, twice over
+    /// too, and never binds the git-only converged hook.
+    #[test]
+    fn a_finished_repository_change_walk_clears_the_floor_and_binds_no_hook() {
+        let line = |op: &str| {
+            format!(
+                r#"{{"op":"{op}","canonical":true,"complete":true,"terminal":true,"digest":"captured-change"}}"#
+            )
+        };
+        let agg = aggregate_serve_records(&format!("{}\n{}", line("a"), line("b")));
+        assert!(agg.complete_canonical_terminal);
+        assert!(served_change(&agg, None, None).is_none());
     }
 
     /// Issue #167, the hook binding: a served root binds only if every declared companion was

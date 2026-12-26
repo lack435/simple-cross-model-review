@@ -73,6 +73,11 @@ pub enum CaptureSummary {
         /// The combined diff hit the byte budget. Segment-level short/lossy `p4 diff` is folded
         /// into `incomplete_changelists`, not here.
         diff_truncated: bool,
+        /// Some file's diff text is missing a part: the byte budget, a cut stream, a
+        /// lossy decode, or a diff command that failed or was never run.
+        /// Unlike a listed binary or out-of-root file, that is text the reviewer was meant to read,
+        /// so it withholds a Codex approval (issue #240). `diff_incomplete >= diff_truncated`.
+        diff_incomplete: bool,
         complete: bool,
     },
 }
@@ -151,6 +156,7 @@ impl CaptureSummary {
                 binary_listed,
                 evidence_units,
                 diff_truncated,
+                diff_incomplete: _,
                 complete,
             } => {
                 let units_floor = *diff_truncated || *incomplete_changelists > 0 || *skipped > 0;
@@ -378,7 +384,7 @@ mod tests {
         let out = s.summary();
         assert!(out.contains("at least 40 files"), "{out}");
         assert!(
-            out.contains("diff truncated at the 400 kB cap (counts are a floor)"),
+            out.contains("diff truncated at the 1500 kB cap (counts are a floor)"),
             "{out}"
         );
         assert!(out.ends_with("partial (see warnings below)"), "{out}");
@@ -454,6 +460,7 @@ mod tests {
             binary_listed: false,
             evidence_units: units,
             diff_truncated,
+            diff_incomplete: diff_truncated,
             complete,
         }
     }
@@ -466,6 +473,7 @@ mod tests {
                 incomplete_changelists,
                 evidence_units,
                 diff_truncated,
+                diff_incomplete,
                 complete,
                 ..
             } => CaptureSummary::Perforce {
@@ -475,6 +483,7 @@ mod tests {
                 binary_listed: true,
                 evidence_units,
                 diff_truncated,
+                diff_incomplete,
                 complete,
             },
             git => git,

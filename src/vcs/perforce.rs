@@ -141,7 +141,10 @@ pub fn capture(
                 captured.push(cl);
                 segments.push(seg);
             }
-            CaptureOne::Skipped(reason) => skipped.push((cl, reason)),
+            CaptureOne::Skipped(reason) => {
+                budget.text_missing = true;
+                skipped.push((cl, reason));
+            }
             CaptureOne::Cancelled => return Capture::default(),
         }
     }
@@ -254,8 +257,11 @@ pub fn capture(
     }
     if diff_truncated {
         warnings.push(format!(
-            "The captured change was incomplete: the combined diff was cut short at the \
-             {MAX_DIFF_BYTES}-byte cap, so the reviewer was not shown all of it."
+            "The captured change was incomplete: the combined diff is at least {} bytes and was cut short at \
+             the {MAX_DIFF_BYTES}-byte cap, so the reviewer was not shown all of it. A re-review \
+             is cut at the same place: split the change into changelists that each fit, and review \
+             them separately.",
+            budget.diff_wanted
         ));
     }
     // Captured-but-incomplete changelists are prompt-only otherwise; the caller cannot see the
@@ -322,6 +328,7 @@ pub fn capture(
                 binary_listed,
                 evidence_units,
                 diff_truncated,
+                diff_incomplete: diff_truncated || budget.text_missing,
                 // Whole only when nothing was skipped, every captured segment was complete apart
                 // from listed binary files, and the combined diff was not budget-cut. Narrower than `capture_complete`, which
                 // also gates baseline eligibility on the client-spec digest -- a different
@@ -492,7 +499,14 @@ fn perforce_disposition(
 /// changelists divide it.
 struct Budget {
     diff_remaining: usize,
+    /// All the diff text `p4` returned, shown or not, so a cut can say how far over the cap the
+    /// change is. A floor: one file's own output can itself be cut at the subprocess cap.
+    diff_wanted: usize,
     diff_truncated: bool,
+    /// Some file's diff text did not arrive, or not whole, for a reason other than the cap: its
+    /// command failed, was cut, was not decodable, or was never run; a file list was cut or could not
+    /// be read; or a whole changelist had no diff to give.
+    text_missing: bool,
     added_remaining: usize,
     files_examined: usize,
     files_included: usize,
@@ -502,7 +516,9 @@ impl Budget {
     fn new() -> Self {
         Self {
             diff_remaining: MAX_DIFF_BYTES,
+            diff_wanted: 0,
             diff_truncated: false,
+            text_missing: false,
             added_remaining: MAX_UNTRACKED_TOTAL_BYTES,
             files_examined: 0,
             files_included: 0,
@@ -513,6 +529,7 @@ impl Budget {
     /// cut short so the caller can mark the affected changelist incomplete and say so in the
     /// prompt -- a caller-only warning would leave the reviewer reading a partial diff blind.
     fn take_diff(&mut self, text: String) -> (String, bool) {
+        self.diff_wanted += text.len();
         let section = truncate(text, self.diff_remaining);
         self.diff_remaining -= section.text.len();
         self.diff_truncated |= section.truncated;
@@ -941,6 +958,7 @@ impl<'a> P4<'a> {
         // was restricted (`p4 describe` redacts a change the user cannot see, e.g. `desc no
         // permission` with no files). Render it as incomplete rather than as an empty change.
         if meta.files.is_empty() {
+            budget.text_missing = true;
             return CaptureOne::Segment(Segment {
                 change: cl,
                 basis: DiffBasis::ServerRevision,
@@ -984,6 +1002,7 @@ impl<'a> P4<'a> {
         };
 
         let sections = parse_describe_diff(&raw);
+        budget.text_missing |= output_truncated || output_lossy;
         // Map every affected file's local location so out-of-root files can be dropped. Every file
         // in the ledger, not only those with a diff section: a submitted add or delete has no
         // section (`describe` runs without `-a`), and mapping only sections reported it as "maps
@@ -1005,6 +1024,7 @@ impl<'a> P4<'a> {
         // was cut rather than conflating them.
         for note in truncation_notes(meta.truncated, false, where_truncated) {
             complete = false;
+            budget.text_missing = true;
             omissions.push(note);
         }
         if desc_truncated {
@@ -1195,6 +1215,7 @@ impl<'a> P4<'a> {
                 .iter()
                 .map(|f| format!("{:<12} {}\n", f.action, safe_label(&f.depot)))
                 .collect();
+            budget.text_missing = true;
             return CaptureOne::Segment(Segment {
                 change: cl,
                 basis: DiffBasis::Workspace,
@@ -1246,6 +1267,7 @@ impl<'a> P4<'a> {
                 .iter()
                 .map(|f| format!("{:<12} {}\n", f.action, safe_label(&f.depot)))
                 .collect();
+            budget.text_missing = true;
             return CaptureOne::Segment(Segment {
                 change: cl,
                 basis: DiffBasis::Workspace,
@@ -1297,6 +1319,7 @@ impl<'a> P4<'a> {
         // command that was cut.
         for note in truncation_notes(meta.truncated, opened_truncated, where_truncated) {
             complete = false;
+            budget.text_missing = true;
             omissions.push(note);
         }
         if desc_truncated {
@@ -1416,6 +1439,7 @@ impl<'a> P4<'a> {
         for (diffed, depot) in edit_targets.iter().enumerate() {
             if diffed >= MAX_EDIT_DIFFS {
                 complete = false;
+                budget.text_missing = true;
                 omissions.push(format!(
                     "more than {MAX_EDIT_DIFFS} files were open for edit; the remaining {} were \
                      not diffed (edit-diff cap reached), so the diff is incomplete.",
@@ -1431,6 +1455,7 @@ impl<'a> P4<'a> {
                 Some(out) if out.cancelled => return CaptureOne::Cancelled,
                 Some(out) => {
                     complete = false;
+                    budget.text_missing = true;
                     omissions.push(format!(
                         "`p4 diff {}` failed, so its diff is missing: {}",
                         safe_label(depot),
@@ -1440,6 +1465,7 @@ impl<'a> P4<'a> {
                 }
                 None => {
                     complete = false;
+                    budget.text_missing = true;
                     omissions.push(format!(
                         "`p4 diff {}` could not be run, so its diff is missing.",
                         safe_label(depot)
@@ -1450,6 +1476,7 @@ impl<'a> P4<'a> {
             // Any shortfall in this file's output makes its unit incomplete (non-elidable) and the
             // segment incomplete, rather than trusting a cut or mis-decoded prefix.
             let output_cut = out.stdout_truncated || out.stdout_lossy || out.stdout_incomplete;
+            budget.text_missing |= output_cut;
             if out.stdout_truncated {
                 complete = false;
                 omissions.push(format!(
@@ -1486,6 +1513,7 @@ impl<'a> P4<'a> {
                 // marked incomplete so the gap is visible.
                 HeaderStrip::Malformed => {
                     complete = false;
+                    budget.text_missing = true;
                     omissions.push(format!(
                         "`p4 diff {}` produced output with no unified header, so it was not shown.",
                         safe_label(depot)
@@ -1518,6 +1546,7 @@ impl<'a> P4<'a> {
         for (printed, depot) in delete_targets.iter().enumerate() {
             if edit_targets.len().min(MAX_EDIT_DIFFS) + printed >= MAX_EDIT_DIFFS {
                 complete = false;
+                budget.text_missing = true;
                 omissions.push(format!(
                     "more than {MAX_EDIT_DIFFS} files were open for edit or delete; the remaining \
                      {} deleted files' content was not fetched (diff cap reached).",
@@ -1527,6 +1556,7 @@ impl<'a> P4<'a> {
             }
             let Some(rev) = rev_by_depot.get(depot.as_str()).cloned().flatten() else {
                 complete = false;
+                budget.text_missing = true;
                 omissions.push(format!(
                     "`{}` is deleted, but its have-revision is unknown, so the removed content is \
                      not shown.",
@@ -1540,6 +1570,7 @@ impl<'a> P4<'a> {
                 Some(out) if out.cancelled => return CaptureOne::Cancelled,
                 Some(out) => {
                     complete = false;
+                    budget.text_missing = true;
                     omissions.push(format!(
                         "`p4 print {}` failed, so the deleted content is missing: {}",
                         safe_label(&spec),
@@ -1549,6 +1580,7 @@ impl<'a> P4<'a> {
                 }
                 None => {
                     complete = false;
+                    budget.text_missing = true;
                     omissions.push(format!(
                         "`p4 print {}` could not be run, so the deleted content is missing.",
                         safe_label(&spec)
@@ -1557,6 +1589,7 @@ impl<'a> P4<'a> {
                 }
             };
             let output_cut = out.stdout_truncated || out.stdout_lossy || out.stdout_incomplete;
+            budget.text_missing |= output_cut;
             if output_cut {
                 complete = false;
                 omissions.push(format!(
@@ -1771,6 +1804,7 @@ impl<'a> P4<'a> {
         };
 
         let mut sections = parse_describe_diff(&raw);
+        budget.text_missing |= output_truncated || output_lossy;
         // `describe -S -du` has a section only for a shelved file with something to diff (an edit
         // or a move/add): an add, a delete or a move/delete has none. The shelf's own file list
         // fills those in as sections with no hunk, so the loop below lists and notes them like a
@@ -1821,6 +1855,7 @@ impl<'a> P4<'a> {
 
         if !ledger_whole {
             complete = false;
+            budget.text_missing = true;
             omissions.push(format!(
                 "`p4 describe -s -S {cl}` could not be read in full, so shelved adds and deletes \
                  (which have no diff section) may be missing from this list."
@@ -1828,6 +1863,7 @@ impl<'a> P4<'a> {
         }
         for note in truncation_notes(false, false, where_truncated) {
             complete = false;
+            budget.text_missing = true;
             omissions.push(note);
         }
         if desc_truncated {
@@ -4309,6 +4345,16 @@ Change 5 by u@c on 2026/01/01\n\n\
             !seg.units[0].collapsed,
             "a moved base revision must re-show the file"
         );
+    }
+
+    #[test]
+    fn a_cut_diff_still_counts_what_the_change_wanted() {
+        let mut budget = Budget::new();
+        let file = "x".repeat(MAX_DIFF_BYTES - 10);
+        assert!(!budget.take_diff(file.clone()).1);
+        assert!(budget.take_diff(file).1);
+        assert!(budget.diff_truncated);
+        assert_eq!(budget.diff_wanted, 2 * (MAX_DIFF_BYTES - 10));
     }
 
     #[test]

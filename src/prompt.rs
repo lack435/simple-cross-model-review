@@ -52,6 +52,10 @@ pub const FOLLOW_UP_GUIDANCE: &str = "This is a follow-up turn in the same revie
 /// is the judgement that must rest on the whole change.
 pub const RESUMED_CANONICAL_DIFF_REMINDER: &str = "The change under review may have moved since your last turn, so re-establish what it is now before you judge it this turn — do not let your verdict rest on a view of the change that is now stale. To return APPROVE you must have called `repository_diff` with `base: \"branch-base\"` and `head: \"worktree\"`, without `path`, following every continuation cursor until `complete: true`: an earlier turn's diff and narrower path diffs do not satisfy that floor. If you only need to re-check the files that changed since your last turn, read them — but an approval still requires having been served the whole current change.";
 
+/// The same reminder for a Perforce change the reviewer has only through `repository_change`
+/// (issue #240): each turn captures it again, and an approval needs that turn's copy read to its end.
+pub const RESUMED_CAPTURED_CHANGE_REMINDER: &str = "The change was captured again for this turn and is available through `repository_change`; it may differ from what you reviewed before. To return APPROVE you must have called `repository_change` this turn and followed every continuation cursor until `complete: true`: an earlier turn's pages do not count.";
+
 pub struct PromptParts<'a> {
     pub instructions: &'a str,
     pub context_paths: &'a [String],
@@ -450,6 +454,25 @@ pub fn thin_capture_repair(nonce: &str, prior_digest: Option<&str>) -> String {
          change is correct, approve; if the missing part changes your answer, say so and name the \
          finding. Anything you could not recover goes under \"What I could not check\". Re-emit your \
          prose review and your machine block reflecting this decision.\n\n",
+    );
+    s.push_str(&machine_block_section(nonce, prior_digest));
+    s.push('\n');
+    s
+}
+
+/// The evidence repair for a Perforce change the reviewer has only through `repository_change`
+/// (issue #240): it approved without paging that change to its end. Like [`evidence_repair`], this is
+/// a re-review.
+pub fn captured_change_repair(nonce: &str, prior_digest: Option<&str>) -> String {
+    let mut s = String::new();
+    s.push_str("## Read the whole captured change before your verdict stands\n\n");
+    s.push_str(
+        "You approved, but this turn you were not served the captured change to its end, so the \
+         approval cannot be accepted yet.\n\n\
+         Call `repository_change` and follow every continuation cursor until the response reports \
+         `complete: true`. Read all of it, then decide again: if it is correct, approve; if any part \
+         is not, request changes and name the finding. Re-emit your prose review and your machine \
+         block reflecting this decision.\n\n",
     );
     s.push_str(&machine_block_section(nonce, prior_digest));
     s.push('\n');
@@ -870,6 +893,20 @@ mod tests {
         let change_at = text.find("## Change under review").expect("change section");
         let guidance_at = text.find("follow-up turn").expect("guidance");
         assert!(change_at < guidance_at, "{text}");
+    }
+
+    #[test]
+    fn the_captured_change_repair_asks_for_every_page_and_a_new_block() {
+        let out = captured_change_repair("rv-1", Some("f1 (open)"));
+        for needed in [
+            "`repository_change`",
+            "`complete: true`",
+            "rv-1",
+            "f1 (open)",
+        ] {
+            assert!(out.contains(needed), "{needed}: {out}");
+        }
+        assert!(!out.contains("branch-base"), "{out}");
     }
 
     #[test]

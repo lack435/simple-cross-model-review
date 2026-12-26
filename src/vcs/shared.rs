@@ -26,7 +26,12 @@ pub(crate) const CAPTURE_BUDGET: Duration = Duration::from_secs(60);
 /// window too, and a diff is attacker-influenced content in a repository we do not trust.
 /// Truncation is always stated in the output; a silently short diff would be worse than
 /// no diff at all.
-pub(crate) const MAX_DIFF_BYTES: usize = 400_000;
+///
+/// This one bounds the combined diff text of a Perforce capture. Codex pages the capture through
+/// `repository_change` and Claude gets it in the prompt, so it is sized for a large changelist to
+/// arrive whole (issue #240), not for a single tool response. `evidence::MAX_CHANGE_BYTES` has to
+/// hold it plus the added-file and generated text.
+pub(crate) const MAX_DIFF_BYTES: usize = 1_500_000;
 pub(crate) const MAX_UNTRACKED_TOTAL_BYTES: usize = 200_000;
 pub(crate) const MAX_UNTRACKED_FILE_BYTES: usize = 60_000;
 /// New files whose contents are included.

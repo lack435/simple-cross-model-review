@@ -14,6 +14,8 @@ pub mod capture_summary;
 pub mod disposition;
 pub mod perforce;
 mod shared;
+#[cfg(test)]
+pub(crate) use shared::MAX_DIFF_BYTES;
 
 use std::sync::atomic::AtomicBool;
 

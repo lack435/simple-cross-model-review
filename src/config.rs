@@ -2260,14 +2260,16 @@ impl Config {
                  `drifted` there means drift could not be determined rather than that nothing \
                  changed. Use `repository_list`, `repository_search`, and `repository_read` \
                  for the live tree. {history} Use continuation cursors whenever \
-                 a result is truncated. Their paths are relative to the reviewed repository root. \
+                 a result is truncated. Print one page per command: your own CLI cuts the middle \
+                 out of longer output, and if you see \"tokens truncated\" you have not read that \
+                 part, so fetch it again in smaller pieces. Their paths are relative to the reviewed repository root. \
                  {shell}"
             );
             if diff_supplied {
                 out.push_str(
                     "\n\nThe selected change was captured before this turn and is available through \
-                     `repository_change`; page it to completion when the review depends on the \
-                     diff. Do not reconstruct it with a repo-relative shell command.",
+                     `repository_change`. Page it to completion: a formal APPROVE is accepted only \
+                     if you were served it end to end this turn. Do not reconstruct it with a repo-relative shell command.",
                 );
             } else if self.vcs == Vcs::Git {
                 out.push_str(
