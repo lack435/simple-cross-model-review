@@ -66,6 +66,13 @@ const MAX_INVENTORY_BYTES: usize = 4_000_000;
 /// the segment is marked incomplete and says so, rather than diffing forever. Generous enough that
 /// ordinary changelists are unaffected.
 const MAX_EDIT_DIFFS: usize = 1_000;
+/// How many per-file `p4` commands run at once. One at a time, a server that takes over a second to
+/// answer used up the capture's time limit at about 45 files (issue #244). Passing many files to one
+/// `p4 diff` would be fewer commands still, but its output cannot be split back into files safely
+/// (see `pending_segment`).
+const P4_PARALLEL: usize = 8;
+/// At most this many files named in the note about files the time limit cut off.
+const MAX_LATE_NAMES: usize = 20;
 /// At most this many per-file reasons in the caller's incomplete-capture warning.
 const MAX_SHORTFALL_REASONS: usize = 20;
 
@@ -145,7 +152,20 @@ pub fn capture(
                 budget.text_missing = true;
                 skipped.push((cl, reason));
             }
-            CaptureOne::Cancelled => return Capture::default(),
+            // A command that never started because the time ran out looks the same as a cancelled one
+            // from below. Only a real cancel may drop the capture without a word (issue #244).
+            CaptureOne::Cancelled if cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                return Capture::default()
+            }
+            CaptureOne::Cancelled => {
+                budget.text_missing = true;
+                let reason = if p4.out_of_time() {
+                    time_limit_reason()
+                } else {
+                    "its metadata could not be read: p4 could not be run".to_string()
+                };
+                skipped.push((cl, reason));
+            }
         }
     }
 
@@ -995,9 +1015,10 @@ impl<'a> P4<'a> {
             Some(out) => {
                 return CaptureOne::Skipped(format!(
                     "`p4 describe -du {cl}` failed: {}",
-                    first_line(&out.diagnostics())
+                    failure_reason(&out)
                 ))
             }
+            None if self.out_of_time() => return CaptureOne::Skipped(time_limit_reason()),
             None => return CaptureOne::Skipped(format!("`p4 describe -du {cl}` could not be run")),
         };
 
@@ -1436,30 +1457,42 @@ impl<'a> P4<'a> {
             .map(|f| (f.depot.as_str(), f.have_rev.clone()))
             .collect();
         let mut unchanged: Vec<String> = Vec::new();
-        for (diffed, depot) in edit_targets.iter().enumerate() {
-            if diffed >= MAX_EDIT_DIFFS {
-                complete = false;
-                budget.text_missing = true;
-                omissions.push(format!(
-                    "more than {MAX_EDIT_DIFFS} files were open for edit; the remaining {} were \
-                     not diffed (edit-diff cap reached), so the diff is incomplete.",
-                    edit_targets.len() - diffed
-                ));
-                break;
-            }
+        // Files whose command the time limit stopped or never let start, reported together below.
+        let mut late: Vec<&str> = Vec::new();
+        if edit_targets.len() > MAX_EDIT_DIFFS {
+            complete = false;
+            budget.text_missing = true;
+            omissions.push(format!(
+                "more than {MAX_EDIT_DIFFS} files were open for edit; the remaining {} were \
+                 not diffed (edit-diff cap reached), so the diff is incomplete.",
+                edit_targets.len() - MAX_EDIT_DIFFS
+            ));
+        }
+        let edits = &edit_targets[..edit_targets.len().min(MAX_EDIT_DIFFS)];
+        for (depot, out) in self.run_each(edits, |depot| {
             // Text files are rendered with the client's LineEnd on sync. Ignore only line
             // endings so an editor switching CRLF to LF cannot spend the capture budget on
             // a whole-file diff; spaces, tabs and real edits must still be reviewed (#130).
-            let out = match self.run(&["diff", "-du", "-dl", depot.as_str()], "") {
+            vec!["diff", "-du", "-dl", depot.as_str()]
+        }) {
+            let out = match out {
                 Some(out) if out.success => out,
                 Some(out) if out.cancelled => return CaptureOne::Cancelled,
+                Some(out) if out.timed_out => {
+                    late.push(depot);
+                    continue;
+                }
+                None if self.out_of_time() => {
+                    late.push(depot);
+                    continue;
+                }
                 Some(out) => {
                     complete = false;
                     budget.text_missing = true;
                     omissions.push(format!(
                         "`p4 diff {}` failed, so its diff is missing: {}",
                         safe_label(depot),
-                        first_line(&out.diagnostics())
+                        failure_reason(&out)
                     ));
                     continue;
                 }
@@ -1543,38 +1576,55 @@ impl<'a> P4<'a> {
         // removes every line. A `TextDiff` unit against that revision -- the comparator a delete
         // is taken against, exactly as for an edit -- so the resume delta treats it like any other
         // diffed file. Shares the edit-diff cap and the diff budget.
-        for (printed, depot) in delete_targets.iter().enumerate() {
-            if edit_targets.len().min(MAX_EDIT_DIFFS) + printed >= MAX_EDIT_DIFFS {
-                complete = false;
-                budget.text_missing = true;
-                omissions.push(format!(
-                    "more than {MAX_EDIT_DIFFS} files were open for edit or delete; the remaining \
-                     {} deleted files' content was not fetched (diff cap reached).",
-                    delete_targets.len() - printed
-                ));
-                break;
+        let room = MAX_EDIT_DIFFS - edits.len();
+        if delete_targets.len() > room {
+            complete = false;
+            budget.text_missing = true;
+            omissions.push(format!(
+                "more than {MAX_EDIT_DIFFS} files were open for edit or delete; the remaining \
+                 {} deleted files' content was not fetched (diff cap reached).",
+                delete_targets.len() - room
+            ));
+        }
+        let mut deletes: Vec<(&String, String, String)> = Vec::new(); // (depot, have-rev, spec)
+        for depot in delete_targets.iter().take(room) {
+            match rev_by_depot.get(depot.as_str()).cloned().flatten() {
+                Some(rev) => {
+                    let spec = format!("{depot}#{rev}");
+                    deletes.push((depot, rev, spec));
+                }
+                None => {
+                    complete = false;
+                    budget.text_missing = true;
+                    omissions.push(format!(
+                        "`{}` is deleted, but its have-revision is unknown, so the removed content \
+                         is not shown.",
+                        safe_label(depot)
+                    ));
+                }
             }
-            let Some(rev) = rev_by_depot.get(depot.as_str()).cloned().flatten() else {
-                complete = false;
-                budget.text_missing = true;
-                omissions.push(format!(
-                    "`{}` is deleted, but its have-revision is unknown, so the removed content is \
-                     not shown.",
-                    safe_label(depot)
-                ));
-                continue;
-            };
-            let spec = format!("{depot}#{rev}");
-            let out = match self.run(&["print", "-q", spec.as_str()], "") {
+        }
+        for ((depot, rev, spec), out) in
+            self.run_each(&deletes, |(_, _, spec)| vec!["print", "-q", spec.as_str()])
+        {
+            let out = match out {
                 Some(out) if out.success => out,
                 Some(out) if out.cancelled => return CaptureOne::Cancelled,
+                Some(out) if out.timed_out => {
+                    late.push(depot);
+                    continue;
+                }
+                None if self.out_of_time() => {
+                    late.push(depot);
+                    continue;
+                }
                 Some(out) => {
                     complete = false;
                     budget.text_missing = true;
                     omissions.push(format!(
                         "`p4 print {}` failed, so the deleted content is missing: {}",
-                        safe_label(&spec),
-                        first_line(&out.diagnostics())
+                        safe_label(spec),
+                        failure_reason(&out)
                     ));
                     continue;
                 }
@@ -1583,7 +1633,7 @@ impl<'a> P4<'a> {
                     budget.text_missing = true;
                     omissions.push(format!(
                         "`p4 print {}` could not be run, so the deleted content is missing.",
-                        safe_label(&spec)
+                        safe_label(spec)
                     ));
                     continue;
                 }
@@ -1595,7 +1645,7 @@ impl<'a> P4<'a> {
                 omissions.push(format!(
                     "`p4 print {}` output was cut short or did not decode cleanly, so the deleted \
                      content may be incomplete.",
-                    safe_label(&spec)
+                    safe_label(spec)
                 ));
             }
             // NUL backstop for a file typed as text that is not: never rendered raw.
@@ -1606,7 +1656,7 @@ impl<'a> P4<'a> {
                 );
                 let deferrable = opened
                     .iter()
-                    .find(|f| f.depot == *depot)
+                    .find(|f| f.depot == **depot)
                     .zip(path_by_depot.get(depot.as_str()));
                 match deferrable {
                     Some((file, path)) => {
@@ -1627,16 +1677,23 @@ impl<'a> P4<'a> {
                 complete = false;
             }
             let local = local_by_depot
-                .get(depot)
+                .get(*depot)
                 .cloned()
-                .unwrap_or_else(|| depot.clone());
+                .unwrap_or_else(|| depot.to_string());
             units.push(Unit::text_diff(
-                depot.clone(),
-                Some(rev),
+                depot.to_string(),
+                Some(rev.clone()),
                 local,
                 hunk,
                 !cut && !output_cut,
             ));
+        }
+
+        if !late.is_empty() {
+            complete = false;
+            budget.text_missing = true;
+            // First, so the caller's bounded list of reasons cannot leave it out.
+            omissions.insert(0, late_note(&late, edits.len() + deletes.len()));
         }
 
         if !unchanged.is_empty() {
@@ -1795,9 +1852,10 @@ impl<'a> P4<'a> {
             Some(out) => {
                 return CaptureOne::Skipped(format!(
                     "`p4 describe -S -du {cl}` failed: {}",
-                    first_line(&out.diagnostics())
+                    failure_reason(&out)
                 ))
             }
+            None if self.out_of_time() => return CaptureOne::Skipped(time_limit_reason()),
             None => {
                 return CaptureOne::Skipped(format!("`p4 describe -S -du {cl}` could not be run"))
             }
@@ -2355,6 +2413,39 @@ impl<'a> P4<'a> {
         }
     }
 
+    /// Whether the capture's time limit has passed, so [`run`](Self::run) starts nothing more.
+    fn out_of_time(&self) -> bool {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .is_zero()
+    }
+
+    /// Run one command per item, [`P4_PARALLEL`] at a time, yielding each item with its own outcome in
+    /// the items' order. Lazy, so only one group's output is held at once and a caller that stops
+    /// early starts no further group.
+    fn run_each<'i, T: Sync>(
+        &'i self,
+        items: &'i [T],
+        args: impl Fn(&'i T) -> Vec<&'i str> + 'i,
+    ) -> impl Iterator<Item = (&'i T, Option<RunOutcome>)> + 'i {
+        items.chunks(P4_PARALLEL).flat_map(move |group| {
+            let outcomes: Vec<Option<RunOutcome>> = std::thread::scope(|scope| {
+                let running: Vec<_> = group
+                    .iter()
+                    .map(|item| {
+                        let args = args(item);
+                        scope.spawn(move || self.run(&args, ""))
+                    })
+                    .collect();
+                running
+                    .into_iter()
+                    .map(|thread| thread.join().unwrap_or(None))
+                    .collect()
+            });
+            group.iter().zip(outcomes)
+        })
+    }
+
     fn run(&self, args: &[&str], stdin: &str) -> Option<RunOutcome> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -2445,10 +2536,7 @@ impl<'a> P4<'a> {
         }
         let command = describe_label(cl, shelved);
         if !out.success {
-            return Some(Err(format!(
-                "`{command}` failed: {}",
-                first_line(&out.diagnostics())
-            )));
+            return Some(Err(format!("`{command}` failed: {}", failure_reason(&out))));
         }
         match parse_describe_ztag(&out.stdout) {
             Some(mut meta) => {
@@ -2470,14 +2558,18 @@ impl<'a> P4<'a> {
             return None;
         }
         if !out.success {
-            // "not opened on this client" is a normal, non-fatal answer -> empty.
+            // "not opened on this client" is a normal, non-fatal answer -> empty. A timeout has no
+            // output either, and is not that answer.
             let diag = out.diagnostics();
+            if out.timed_out {
+                return Some(Err(failure_reason(&out)));
+            }
             if diag.contains("not opened") || diag.trim().is_empty() {
                 return Some(Ok((Vec::new(), false)));
             }
             return Some(Err(format!(
                 "`p4 opened -c {cl}` failed: {}",
-                first_line(&diag)
+                failure_reason(&out)
             )));
         }
         // A dropped record, or any untrustworthy stream (capped, lossy, incomplete), means the
@@ -2506,7 +2598,9 @@ impl<'a> P4<'a> {
                 parse_where_ztag(&out.stdout),
                 out.stdout_truncated || out.stdout_lossy || out.stdout_incomplete,
             ),
-            _ => (BTreeMap::new(), false),
+            Some(out) if !out.timed_out => (BTreeMap::new(), false),
+            // Never answered, so no file is known to be outside the working root.
+            _ => (BTreeMap::new(), true),
         }
     }
 }
@@ -3234,6 +3328,43 @@ fn root_relative(path: &Path, cwd: &Path) -> String {
     }
 }
 
+/// Why a `p4` command that ran did not succeed. A command stopped at the capture's time limit usually
+/// printed nothing, and "(no output)" reads like a Perforce fault (issue #244).
+fn failure_reason(out: &RunOutcome) -> String {
+    if out.timed_out {
+        time_limit_reason()
+    } else {
+        first_line(&out.diagnostics())
+    }
+}
+
+fn time_limit_reason() -> String {
+    format!(
+        "the capture reached its {}-second time limit",
+        CAPTURE_BUDGET.as_secs()
+    )
+}
+
+/// The one note for every edited or deleted file the time limit cut off, out of `wanted` in all.
+fn late_note(late: &[&str], wanted: usize) -> String {
+    let mut names = late
+        .iter()
+        .take(MAX_LATE_NAMES)
+        .map(|depot| format!("`{}`", safe_label(depot)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if late.len() > MAX_LATE_NAMES {
+        names.push_str(&format!(" and {} more", late.len() - MAX_LATE_NAMES));
+    }
+    format!(
+        "{}: {} of {wanted} edited or deleted text files were not read in time, so they have no \
+         diff here: {names}. Perforce did not report an error; a changelist with fewer files needs less \
+         time.",
+        time_limit_reason(),
+        late.len()
+    )
+}
+
 fn first_line(text: &str) -> String {
     text.lines()
         .find(|l| !l.trim().is_empty())
@@ -3269,7 +3400,7 @@ fn truncation_notes(meta: bool, opened: bool, wher: bool) -> Vec<String> {
     }
     if wher {
         notes.push(
-            "`p4 where` output hit the output size cap, did not decode cleanly, or ended before it was fully read, so some files \
+            "`p4 where` did not finish, or its output hit the output size cap, did not decode cleanly, or ended before it was fully read, so some files \
              may be missing their local mapping and treated as out of the working root."
                 .to_string(),
         );
@@ -3907,6 +4038,71 @@ Change 5 by u@c on 2026/01/01\n\n\
             root
         ));
         assert!(!lexically_within(Path::new("C:\\dev\\other\\x"), root));
+    }
+
+    #[test]
+    fn late_note_names_the_time_limit_and_bounds_the_file_names() {
+        let short = late_note(&["//depot/a", "//depot/b"], 43);
+        assert!(short.contains("60-second time limit"), "{short}");
+        assert!(short.contains("2 of 43"), "{short}");
+        assert!(short.contains("`//depot/a`, `//depot/b`."), "{short}");
+
+        let names: Vec<String> = (0..25).map(|i| format!("//depot/f{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let long = late_note(&names, 100);
+        assert!(long.contains("`//depot/f19` and 5 more."), "{long}");
+        assert!(!long.contains("//depot/f20"), "{long}");
+    }
+
+    /// A `P4` that runs `bin` in place of p4, to exercise the runner without a server.
+    fn fake_p4<'a>(bin: &Path, cancel: &'a AtomicBool, limit: std::time::Duration) -> P4<'a> {
+        P4 {
+            bin: bin.to_path_buf(),
+            cwd: Path::new("."),
+            cancel,
+            deadline: Instant::now() + limit,
+            client: None,
+            hook: None,
+        }
+    }
+
+    #[test]
+    fn run_each_keeps_every_outcome_with_its_own_item() {
+        let bin =
+            std::env::temp_dir().join(format!("cross-review-echo-{}.cmd", std::process::id()));
+        std::fs::write(&bin, "@echo %*\r\n").unwrap();
+        let cancel = AtomicBool::new(false);
+        let p4 = fake_p4(&bin, &cancel, std::time::Duration::from_secs(60));
+        let items: Vec<String> = (0..P4_PARALLEL * 2 + 3)
+            .map(|i| format!("item-{i}-end"))
+            .collect();
+        let got: Vec<_> = p4
+            .run_each(&items, |item| vec!["diff", item.as_str()])
+            .collect();
+        let _ = std::fs::remove_file(&bin);
+        assert_eq!(got.len(), items.len());
+        for ((item, out), expected) in got.iter().zip(&items) {
+            assert_eq!(*item, expected);
+            let out = out.as_ref().expect("the command ran");
+            assert!(out.stdout.contains(expected.as_str()), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn past_the_deadline_nothing_runs_and_the_reason_is_time() {
+        let cancel = AtomicBool::new(false);
+        let p4 = fake_p4(
+            Path::new("does-not-exist.exe"),
+            &cancel,
+            std::time::Duration::ZERO,
+        );
+        assert!(p4.out_of_time());
+        let items = vec!["a".to_string(), "b".to_string()];
+        assert!(p4
+            .run_each(&items, |i| vec![i.as_str()])
+            .all(|(_, out)| out.is_none()));
+        // Unanswered `where` must not read as "every file is outside the working root".
+        assert!(p4.where_of(["//depot/a"].into_iter()).1);
     }
 
     #[test]

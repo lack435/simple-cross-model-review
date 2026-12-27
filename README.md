@@ -329,6 +329,11 @@ and a warning says how large the diff is: split the change into changelists that
 re-review is cut at the same place. A Codex approval does not count either when a file's diff could
 not be read whole.
 
+The whole capture has 60 seconds. It runs one `p4` command per edited or deleted file, eight at a
+time, so a server that takes a second per command has time for a few hundred files. If the time runs
+out, a warning says so and how many files were missed: split the change into smaller changelists,
+because a re-review has the same limit.
+
 Beyond the captured change, a Perforce reviewer can read history through the evidence tools.
 `repository_history` lists submitted changelists, and `repository_revision` describes a
 changelist or reads a file as of one. `repository_diff` compares a file across changelists or

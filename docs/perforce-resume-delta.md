@@ -100,6 +100,11 @@ The combined `-du -dl` invocation and capture behavior were tested with P4/P4D
 2025.2/2907753 on Windows. Run `test-perforce-line-endings.ps1` (requires `p4`, `p4d` and
 `cargo`) for the synthetic local-server regression; it makes no model calls.
 
+Each edit or delete costs its own `p4` command, because one `p4 diff` over many files prints no
+per-file banner and cannot be split safely (issue #119). Eight run at once, within the capture's
+60-second limit (issue #244). `test-perforce-slow-server.ps1` covers both a slow server that finishes
+and one that runs out of time.
+
 ## Complete case coverage
 
 | CL type | Between-turn behaviour | Result |
