@@ -1486,10 +1486,19 @@ fn tool(name: &str, description: &str, properties: &[(&str, &str)], required: &[
     let mut input_schema = json!({
         "type":"object","properties":props,"required":required,"additionalProperties":false
     });
+    // `anyOf`, not `oneOf`: a continuation may repeat the first request beside its cursor.
     if name == "repository_search" {
-        input_schema["oneOf"] = json!([{"required":["query"]},{"required":["cursor"]}]);
+        input_schema["anyOf"] = json!([{"required":["query"]},{"required":["cursor"]}]);
     } else if name == "repository_revision" {
-        input_schema["oneOf"] = json!([{"required":["id"]},{"required":["cursor"]}]);
+        input_schema["anyOf"] = json!([{"required":["id"]},{"required":["cursor"]}]);
+    }
+    let mut description = description.to_string();
+    if properties.iter().any(|(key, _)| *key == "cursor") {
+        description.push_str(
+            " To continue a truncated result, call again with the 'cursor' it returned; the other \
+             arguments may be repeated unchanged or left out. A call without a cursor starts again \
+             at the first page, so if a call returns an error, read it instead of continuing a loop.",
+        );
     }
     json!({
         "name":name,
