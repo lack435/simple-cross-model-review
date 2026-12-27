@@ -2260,7 +2260,8 @@ impl Config {
                  `drifted` there means drift could not be determined rather than that nothing \
                  changed. Use `repository_list`, `repository_search`, and `repository_read` \
                  for the live tree. {history} Use continuation cursors whenever \
-                 a result is truncated. Print one page per command: your own CLI cuts the middle \
+                 a result is truncated, and stop if a call returns an error: a loop that carries on \
+                 without a cursor only fetches the first page again. Print one page per command: your own CLI cuts the middle \
                  out of longer output, and if you see \"tokens truncated\" you have not read that \
                  part, so fetch it again in smaller pieces. Their paths are relative to the reviewed repository root. \
                  {shell}"

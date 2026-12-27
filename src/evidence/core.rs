@@ -572,9 +572,14 @@ where
     })
 }
 
+/// The arguments that may change from page to page of one walk.
+const PAGE_ARGUMENTS: [&str; 3] = ["cursor", "limit", "limit_bytes"];
+
 #[derive(Clone)]
 struct CursorPage {
     operation: String,
+    /// The request the walk began with, less its cursor and page size; see `check_continuation`.
+    request: serde_json::Map<String, Value>,
     values: Vec<Value>,
     offset: usize,
     source_complete: bool,
@@ -646,6 +651,8 @@ pub struct Core {
     bundle: Bundle,
     root: PathBuf,
     cursors: HashMap<String, CursorPage>,
+    /// The request in flight, less its cursor and page size. A cursor it mints keeps a copy.
+    request: serde_json::Map<String, Value>,
     /// Live `repository_diff` pulls, keyed by the operation id `first_diff_page` mints.
     ops: HashMap<String, DiffOp>,
     /// Distinguishes this evidence-server process from any other that writes to the same
@@ -755,6 +762,7 @@ impl Core {
             bundle,
             root,
             cursors: HashMap::new(),
+            request: serde_json::Map::new(),
             ops: HashMap::new(),
             // Process id plus the nanoseconds this `Core` was built, the same shape the status
             // preflight uses for its own one-off ids. Two evidence servers in one review run
@@ -892,6 +900,11 @@ impl Core {
         let args = arguments.as_object().ok_or_else(|| {
             EvidenceError::new("invalid_arguments", "arguments must be an object")
         })?;
+        self.request = args
+            .iter()
+            .filter(|(key, _)| !PAGE_ARGUMENTS.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
         let result = match name {
             "repository_scope" => {
                 require_only(args, &[])?;
@@ -1048,7 +1061,7 @@ impl Core {
             self.bundle.limits.max_entries,
         )?;
         if let Some(cursor) = optional_string(args, "cursor")? {
-            cursor_only(args, &["cursor", "limit"])?;
+            self.check_continuation("repository_list", &cursor)?;
             return self.cursor_page("repository_list", &cursor, limit, "entries");
         }
         let path = optional_string(args, "path")?.unwrap_or_default();
@@ -1117,7 +1130,7 @@ impl Core {
             self.bundle.limits.max_matches,
         )?;
         if let Some(cursor) = optional_string(args, "cursor")? {
-            cursor_only(args, &["cursor", "limit"])?;
+            self.check_continuation("repository_search", &cursor)?;
             return self.cursor_page("repository_search", &cursor, limit, "matches");
         }
         let query = required_string(args, "query")?;
@@ -1454,7 +1467,7 @@ impl Core {
             self.bundle.limits.max_history,
         )?;
         if let Some(cursor) = optional_string(args, "cursor")? {
-            cursor_only(args, &["cursor", "limit"])?;
+            self.check_continuation("repository_history", &cursor)?;
             return self.cursor_page("repository_history", &cursor, limit, "commits");
         }
         let path = optional_string(args, "path")?.unwrap_or_default();
@@ -1501,7 +1514,7 @@ impl Core {
             self.bundle.limits.max_change_bytes,
         )? as usize;
         if let Some(cursor) = optional_string(args, "cursor")? {
-            cursor_only(args, &["cursor", "limit_bytes"])?;
+            self.check_continuation("repository_revision", &cursor)?;
             return self.text_cursor("repository_revision", &cursor, limit, "content");
         }
         let id = required_string(args, "id")?;
@@ -1545,7 +1558,7 @@ impl Core {
             self.bundle.limits.max_change_bytes,
         )? as usize;
         if let Some(cursor) = optional_string(args, "cursor")? {
-            cursor_only(args, &["cursor", "limit_bytes"])?;
+            self.check_continuation("repository_diff", &cursor)?;
             return self.diff_cursor(&cursor, limit);
         }
         let base = optional_string(args, "base")?.unwrap_or_else(|| "branch-base".to_string());
@@ -1605,7 +1618,7 @@ impl Core {
             self.bundle.limits.max_history,
         )?;
         if let Some(cursor) = optional_string(args, "cursor")? {
-            cursor_only(args, &["cursor", "limit"])?;
+            self.check_continuation("repository_history", &cursor)?;
             return self.cursor_page("repository_history", &cursor, limit, "commits");
         }
         let path = optional_string(args, "path")?.unwrap_or_default();
@@ -1654,7 +1667,7 @@ impl Core {
             self.bundle.limits.max_change_bytes,
         )? as usize;
         if let Some(cursor) = optional_string(args, "cursor")? {
-            cursor_only(args, &["cursor", "limit_bytes"])?;
+            self.check_continuation("repository_revision", &cursor)?;
             return self.text_cursor("repository_revision", &cursor, limit, "content");
         }
         let change = super::perforce::changelist(&required_string(args, "id")?, "id")?;
@@ -1686,7 +1699,7 @@ impl Core {
             self.bundle.limits.max_change_bytes,
         )? as usize;
         if let Some(cursor) = optional_string(args, "cursor")? {
-            cursor_only(args, &["cursor", "limit_bytes"])?;
+            self.check_continuation("repository_diff", &cursor)?;
             return self.text_cursor("repository_diff", &cursor, limit, "diff");
         }
         let path = optional_string(args, "path")?.unwrap_or_default();
@@ -2133,6 +2146,7 @@ impl Core {
             token.clone(),
             CursorPage {
                 operation: operation.to_string(),
+                request: self.request.clone(),
                 values,
                 offset,
                 source_complete,
@@ -2144,6 +2158,49 @@ impl Core {
         // one cursor per call, so one slot is enough.
         self.stage().cursor_stored = Some(token.clone());
         token
+    }
+
+    /// Accept a continuation that repeats the arguments its walk began with, and refuse one that
+    /// changes them.
+    ///
+    /// Repeating them used to be refused as `unknown argument 'base'`. A reviewer paging in a script
+    /// that did not check for errors then read an undefined cursor out of the error, dropped it from
+    /// the next call, and so asked for page 1 again until its budget was gone (issue #242). A changed
+    /// argument is still an error, because the page served would not be what was asked for.
+    fn check_continuation(&mut self, operation: &str, token: &str) -> Result<(), EvidenceError> {
+        // An unknown cursor, or another tool's, is `take_cursor`'s to refuse.
+        let page = self.cursors.get(token);
+        let Some(page) = page.filter(|page| page.operation == operation) else {
+            return Ok(());
+        };
+        // An omitted argument and its default are the same request. So is an empty string, even where a
+        // first request refuses one (a Perforce `before`): it can only mean "not given", the pages are
+        // the same, and refusing it here would only bring back the error this exists to avoid.
+        let effective = |request: &serde_json::Map<String, Value>, key: &str| match request
+            .get(key)
+            .filter(|value| !value.is_null())
+        {
+            Some(value) => value.clone(),
+            None => match key {
+                "base" if self.bundle.vcs == VcsKind::Git => json!("branch-base"),
+                "head" => json!("worktree"),
+                _ => json!(""),
+            },
+        };
+        for (key, value) in &self.request {
+            if !value.is_null() && effective(&self.request, key) != effective(&page.request, key) {
+                return Err(EvidenceError::new(
+                    "invalid_arguments",
+                    format!(
+                        "'{key}' differs from the request this cursor continues. The cursor already \
+                         carries it: send the cursor with '{key}' unchanged or left out, or start a \
+                         new request without the cursor"
+                    ),
+                ));
+            }
+        }
+        self.request = page.request.clone();
+        Ok(())
     }
 
     fn take_cursor(&mut self, token: &str, operation: &str) -> Result<CursorPage, EvidenceError> {
@@ -3077,12 +3134,6 @@ fn require_only(
         ));
     }
     Ok(())
-}
-fn cursor_only(
-    args: &serde_json::Map<String, Value>,
-    allowed: &[&str],
-) -> Result<(), EvidenceError> {
-    require_only(args, allowed)
 }
 fn required_string(
     args: &serde_json::Map<String, Value>,
@@ -6271,6 +6322,114 @@ foreach ($f in $in.files) {{
             .filter(|l| !l.trim().is_empty())
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    /// Issue #242: a scripted walk that repeats its first request beside each cursor reaches the end,
+    /// where the refusal used to send it back to page 1 until the budget ran out.
+    #[test]
+    fn a_diff_walk_that_repeats_its_arguments_reaches_the_end() {
+        let Some((_dir, _rec_dir, base, mut core, _rec)) = diff_core("ev242-diff", |_| {}) else {
+            eprintln!("skipping: git is not on PATH");
+            return;
+        };
+        let whole = core
+            .call("repository_diff", &json!({"base": base}))
+            .unwrap();
+        assert_eq!(whole["complete"], true);
+
+        // `head` is left out at first and then sent as its default, which is the same request.
+        let mut page = core
+            .call("repository_diff", &json!({"base": base, "limit_bytes": 64}))
+            .unwrap();
+        let mut text = page["diff"].as_str().unwrap().to_string();
+        let mut pages = 1;
+        while let Some(cursor) = page["cursor"].as_str().map(str::to_string) {
+            page = core
+                .call(
+                    "repository_diff",
+                    &json!({"base": base, "head": "worktree", "path": null, "cursor": cursor,
+                            "limit_bytes": 64}),
+                )
+                .unwrap();
+            text.push_str(page["diff"].as_str().unwrap());
+            pages += 1;
+        }
+        assert!(pages > 2, "the comparison must survive several pages");
+        assert_eq!(text, whole["diff"].as_str().unwrap());
+    }
+
+    #[test]
+    fn a_changed_argument_beside_a_cursor_is_refused_and_the_cursor_survives() {
+        let Some((_dir, _rec_dir, base, mut core, _rec)) = diff_core("ev242-changed", |_| {})
+        else {
+            eprintln!("skipping: git is not on PATH");
+            return;
+        };
+        let first = core
+            .call("repository_diff", &json!({"base": base, "limit_bytes": 64}))
+            .unwrap();
+        let cursor = first["cursor"].as_str().expect("a cursor").to_string();
+        for changed in [
+            json!({"cursor": cursor, "base": "head"}),
+            json!({"cursor": cursor, "head": "index"}),
+            json!({"cursor": cursor, "path": "a.txt"}),
+        ] {
+            let err = core.call("repository_diff", &changed).unwrap_err();
+            assert_eq!(err.code, "invalid_arguments");
+            assert!(
+                err.message
+                    .contains("differs from the request this cursor continues"),
+                "{}",
+                err.message
+            );
+        }
+        core.call("repository_diff", &json!({"cursor": cursor}))
+            .expect("a refused continuation must not cost the cursor");
+    }
+
+    /// The other paged tools share the rule, and an argument no tool takes is still unknown.
+    #[test]
+    fn list_and_search_accept_their_own_arguments_beside_a_cursor() {
+        let dir = temp_dir("ev242-list");
+        fs::create_dir(dir.as_path().join("sub")).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(dir.as_path().join("sub").join(name), "alpha\n").unwrap();
+        }
+        let mut core = Core::new(bundle(dir.as_path())).unwrap();
+        for (tool, field, request, changed) in [
+            (
+                "repository_list",
+                "entries",
+                json!({"path": "sub", "limit": 1}),
+                json!({"path": ""}),
+            ),
+            (
+                "repository_search",
+                "matches",
+                json!({"query": "alpha", "path": "sub", "limit": 1}),
+                json!({"query": "beta"}),
+            ),
+        ] {
+            let mut args = request.clone();
+            let mut seen = 0;
+            loop {
+                let page = core.call(tool, &args).unwrap();
+                seen += page[field].as_array().unwrap().len();
+                let Some(cursor) = page["cursor"].as_str() else {
+                    break;
+                };
+                let mut other = changed.clone();
+                other["cursor"] = json!(cursor);
+                let err = core.call(tool, &other).unwrap_err();
+                assert_eq!(err.code, "invalid_arguments", "{tool}: {}", err.message);
+                args["cursor"] = json!(cursor);
+            }
+            assert_eq!(seen, 3, "{tool} must reach the end, once");
+        }
+        let err = core
+            .call("repository_list", &json!({"cursor": "x", "base": "head"}))
+            .unwrap_err();
+        assert_eq!(err.message, "unknown argument 'base'");
     }
 
     /// The whole point of holding the text on the operation: a chain of N pages keeps one copy of
