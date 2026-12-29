@@ -578,6 +578,11 @@ const PAGE_ARGUMENTS: [&str; 3] = ["cursor", "limit", "limit_bytes"];
 #[derive(Clone)]
 struct CursorPage {
     operation: String,
+    /// Whether the cursor still works after its page is served (issue #246). The reviewer's own client
+    /// can cut a page out of a result this server has already written, and only the reviewer knows.
+    /// Set for the change itself (`repository_diff` on git, `repository_change`), whose cursors hold
+    /// an offset and nothing else; the other tools' cursors carry their whole result.
+    reusable: bool,
     /// The request the walk began with, less its cursor and page size; see `check_continuation`.
     request: serde_json::Map<String, Value>,
     values: Vec<Value>,
@@ -601,7 +606,12 @@ struct CursorPage {
 /// destroys the walk: it costs one retryable page, not a lost review (plan r4, review round 4).
 pub(super) const ENVELOPE_RESERVE: usize = 4096;
 
-/// One `repository_diff` pull, held for the life of its cursor chain (issue #197).
+/// Finished multi-page diffs whose text is kept so that a lost page can be asked for again (issue
+/// #246). More than one, so a couple of narrower diffs in between do not push out the whole change.
+const FINISHED_OPS_KEPT: usize = 4;
+
+/// One `repository_diff` pull, held for the life of its cursor chain (issue #197) and, once finished,
+/// until [`FINISHED_OPS_KEPT`] later ones have finished too.
 ///
 /// The composed text lives here once per operation rather than being cloned into every
 /// continuation cursor, so a chain of N pages keeps one copy instead of N and a cursor stranded by
@@ -641,7 +651,7 @@ struct PendingCommit {
     cursor_stored: Option<String>,
     /// An operation this call minted, dropped on rollback.
     op_stored: Option<String>,
-    /// An operation whose chain ended on this page, dropped on *commit*.
+    /// An operation whose chain ended on this page, retired on *commit*.
     op_finished: Option<String>,
     /// Appended to the serve-record file on commit, and never written on rollback.
     serve_record: Option<Value>,
@@ -655,6 +665,8 @@ pub struct Core {
     request: serde_json::Map<String, Value>,
     /// Live `repository_diff` pulls, keyed by the operation id `first_diff_page` mints.
     ops: HashMap<String, DiffOp>,
+    /// Finished operations still in `ops`, oldest first; see [`FINISHED_OPS_KEPT`].
+    finished_ops: VecDeque<String>,
     /// Distinguishes this evidence-server process from any other that writes to the same
     /// serve-record file (issue #200).
     ///
@@ -764,6 +776,7 @@ impl Core {
             cursors: HashMap::new(),
             request: serde_json::Map::new(),
             ops: HashMap::new(),
+            finished_ops: VecDeque::new(),
             // Process id plus the nanoseconds this `Core` was built, the same shape the status
             // preflight uses for its own one-off ids. Two evidence servers in one review run
             // sequentially, so a reused process id is conceivable; the timestamp settles it.
@@ -981,7 +994,18 @@ impl Core {
         };
         self.returned_bytes = self.returned_bytes.saturating_add(pending.bytes);
         if let Some(op) = pending.op_finished {
-            self.ops.remove(&op);
+            if pending.op_stored.as_deref() == Some(op.as_str()) {
+                // One page, so no cursor exists that could ask for it again.
+                self.ops.remove(&op);
+            } else {
+                self.finished_ops.retain(|kept| *kept != op);
+                self.finished_ops.push_back(op);
+                if self.finished_ops.len() > FINISHED_OPS_KEPT {
+                    if let Some(oldest) = self.finished_ops.pop_front() {
+                        self.ops.remove(&oldest);
+                    }
+                }
+            }
         }
         if let Some(record) = pending.serve_record {
             self.append_serve_record(&record);
@@ -1793,8 +1817,8 @@ impl Core {
         };
         let staged = self.stage();
         staged.op_stored = Some(op.clone());
-        // A one-page pull is born finished: retire the operation when this page commits, rather
-        // than leaving its text held for the rest of the turn.
+        // A one-page pull is born finished: drop the operation when this page commits, since no
+        // cursor can ask for it again.
         staged.op_finished = terminal.then(|| op.clone());
         staged.serve_record = Some(json!({
             "op": op,
@@ -1836,7 +1860,8 @@ impl Core {
         let diff_op = self.ops.get(&op).ok_or_else(|| {
             EvidenceError::new(
                 "invalid_cursor",
-                "the diff this cursor continues is no longer held; pull repository_diff again",
+                "the diff this cursor continues is no longer held; call repository_diff again \
+                 without a cursor to start it over",
             )
         })?;
         let text = Arc::clone(&diff_op.text);
@@ -2146,6 +2171,8 @@ impl Core {
             token.clone(),
             CursorPage {
                 operation: operation.to_string(),
+                reusable: operation == "repository_change"
+                    || (operation == "repository_diff" && self.bundle.vcs == VcsKind::Git),
                 request: self.request.clone(),
                 values,
                 offset,
@@ -2207,26 +2234,36 @@ impl Core {
         let state = self.cursors.remove(token).ok_or_else(|| {
             EvidenceError::new(
                 "invalid_cursor",
-                "cursor is missing, expired, or already consumed",
+                format!(
+                    "this server does not hold that cursor: it was already used, or it came from \
+                     another server. Call {operation} again without a cursor to start over"
+                ),
             )
         })?;
         if state.operation != operation {
             // Put it back: a cursor offered to the wrong tool is a caller mistake, not a reason to
             // destroy a cursor the right tool could still use.
+            let message = format!(
+                "that cursor belongs to {}, where it still works, not to {operation}",
+                state.operation
+            );
             self.cursors.insert(token.to_string(), state);
-            return Err(EvidenceError::new(
-                "invalid_cursor",
-                "cursor does not match this operation",
-            ));
+            return Err(EvidenceError::new("invalid_cursor", message));
+        }
+        if state.reusable {
+            // It never left as far as the reviewer is concerned, so there is nothing to restore. Any
+            // page reached this way still has every page before it served: only serving a page mints
+            // the cursor to the next.
+            self.cursors.insert(token.to_string(), state.clone());
+            return Ok(state);
         }
         // Held for restoration, on the same terms as `store_cursor` above: if this page's response
         // is refused, cancelled, replaced or unwritten, the cursor it consumed comes back and the
         // page is retried at the same offset instead of restarting the pagination (review f1).
         //
-        // The clone is transient — dropped at commit or rollback — and small for every route but
-        // `text_cursor`, whose cursors still carry their text (`repository_revision` and the
-        // Perforce diff); there it is one extra copy of that text for the duration of the call.
-        // `repository_diff` is unaffected: since issue #197 its cursors hold `{op, offset}` only.
+        // The clone is transient — dropped at commit or rollback. For `text_cursor`, whose cursors
+        // still carry their text (`repository_revision` and the Perforce diff), it is one extra copy
+        // of that text for the duration of the call.
         self.stage().cursor_taken = Some((token.to_string(), state.clone()));
         Ok(state)
     }
@@ -6435,7 +6472,7 @@ foreach ($f in $in.files) {{
     /// The whole point of holding the text on the operation: a chain of N pages keeps one copy of
     /// the composed diff, not N, and no cursor carries one.
     #[test]
-    fn a_diff_chain_holds_one_copy_of_the_text_and_retires_it_on_the_terminal_page() {
+    fn a_diff_chain_holds_one_copy_of_the_text_whatever_its_page_count() {
         let Some((_dir, _rec_dir, base, mut core, _rec)) = diff_core("ev197-chain", |_| {}) else {
             eprintln!("skipping: git is not on PATH");
             return;
@@ -6468,13 +6505,110 @@ foreach ($f in $in.files) {{
             pages > 2,
             "the fixture diff should take several 64-byte pages, took {pages}"
         );
-        // Terminal page committed, so the operation and its text are gone rather than held for the
-        // rest of the turn.
-        assert!(core.ops.is_empty(), "a finished operation is retired");
+    }
+
+    /// Issue #246: every page of a diff can be asked for again, the last one included, and a repeat
+    /// neither loses the walk nor lets it look finished before it is.
+    #[test]
+    fn a_diff_page_can_be_asked_for_again_with_the_same_cursor() {
+        let Some((_dir, _rec_dir, base, mut core, rec)) = diff_core("ev246-again", |_| {}) else {
+            eprintln!("skipping: git is not on PATH");
+            return;
+        };
+        let whole = core
+            .call("repository_diff", &json!({"base": base}))
+            .unwrap()["diff"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(core.ops.is_empty(), "a one-page pull is not held");
+
+        let mut page = core
+            .call("repository_diff", &json!({"base": base, "limit_bytes": 64}))
+            .unwrap();
+        let mut text = page["diff"].as_str().unwrap().to_string();
+        let mut pages = 1;
+        while let Some(cursor) = page["cursor"].as_str().map(str::to_string) {
+            let args = json!({"cursor": cursor, "limit_bytes": 64});
+            let lost = core.call("repository_diff", &args).unwrap();
+            // A repeat may ask for less, which is the way to get a cut page through.
+            let smaller = core
+                .call(
+                    "repository_diff",
+                    &json!({"cursor": cursor, "limit_bytes": 8}),
+                )
+                .unwrap();
+            assert!(lost["diff"]
+                .as_str()
+                .unwrap()
+                .starts_with(smaller["diff"].as_str().unwrap()));
+            page = core.call("repository_diff", &args).unwrap();
+            assert_eq!(page["diff"], lost["diff"]);
+            assert_eq!(page["complete"], lost["complete"]);
+            text.push_str(page["diff"].as_str().unwrap());
+            pages += 1;
+        }
+        assert!(pages > 2, "the comparison must survive several pages");
+        assert_eq!(text, whole);
+        // The one-page pull and this walk's last page, served twice, are the only terminal records.
+        let terminal = records(&rec)
+            .iter()
+            .filter(|r| r["terminal"] == true)
+            .count();
+        assert_eq!(terminal, 3);
+    }
+
+    #[test]
+    fn a_repeated_change_page_is_served_again_and_a_lost_one_restarts() {
+        let dir = temp_dir("ev246-change");
+        let mut core = Core::new(bundle(dir.as_path())).unwrap();
+        let first = core
+            .call("repository_change", &json!({"limit_bytes": 2}))
+            .unwrap();
+        let args = json!({"cursor": first["cursor"], "limit_bytes": 2});
+        let page = core.call("repository_change", &args).unwrap();
+        let again = core.call("repository_change", &args).unwrap();
+        assert_eq!(page["content"], again["content"]);
+
+        let err = core
+            .call("repository_change", &json!({"cursor": "unknown"}))
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_cursor");
         assert!(
-            core.cursors.is_empty(),
-            "no cursor outlives a terminal page"
+            err.message
+                .contains("Call repository_change again without a cursor"),
+            "{}",
+            err.message
         );
+    }
+
+    /// Finished diffs are kept for a repeat, but not without limit, and one that was dropped says how
+    /// to get it back.
+    #[test]
+    fn only_the_latest_finished_diffs_are_kept() {
+        let Some((_dir, _rec_dir, base, mut core, _rec)) = diff_core("ev246-kept", |_| {}) else {
+            eprintln!("skipping: git is not on PATH");
+            return;
+        };
+        let mut last_cursors = Vec::new();
+        for _ in 0..=FINISHED_OPS_KEPT {
+            let first = core
+                .call("repository_diff", &json!({"base": base, "limit_bytes": 64}))
+                .unwrap();
+            let args = json!({"cursor": first["cursor"]});
+            assert_eq!(
+                core.call("repository_diff", &args).unwrap()["complete"],
+                true
+            );
+            last_cursors.push(args);
+        }
+        assert_eq!(core.ops.len(), FINISHED_OPS_KEPT);
+        let err = core.call("repository_diff", &last_cursors[0]).unwrap_err();
+        assert_eq!(err.code, "invalid_cursor");
+        assert!(err.message.contains("without a cursor"), "{}", err.message);
+        core.call("repository_diff", &last_cursors[1])
+            .expect("a kept diff still serves its last page");
+        assert_eq!(core.ops.len(), FINISHED_OPS_KEPT);
     }
 
     /// The rollback half of the transaction. A page refused by the cumulative byte cap must leave
@@ -6715,6 +6849,11 @@ foreach ($f in $in.files) {{
             .call("repository_search", &json!({"cursor": cursor.clone()}))
             .unwrap_err();
         assert_eq!(err.code, "invalid_cursor", "{}", err.message);
+        assert!(
+            err.message.contains("belongs to repository_list"),
+            "{}",
+            err.message
+        );
         let resumed = core.call("repository_list", &json!({"cursor": cursor, "limit": 1}));
         assert!(
             resumed.is_ok(),

@@ -157,7 +157,8 @@ fn companions_section(companions: &[crate::companion::Companion], formal: bool) 
              reviewed repository root **and of every companion above**: call each server's \
              `repository_diff` with `base: \"branch-base\"` and `head: \"worktree\"`, without `path`, \
              following every continuation cursor until `complete: true`. Cursors belong to the server \
-             that issued them; never pass one to a different server.\n",
+             that issued them; never pass one to a different server. Read one server's diff to its end \
+             before you start the next.\n",
         );
     }
     out

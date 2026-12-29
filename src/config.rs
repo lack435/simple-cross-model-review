@@ -2261,9 +2261,12 @@ impl Config {
                  changed. Use `repository_list`, `repository_search`, and `repository_read` \
                  for the live tree. {history} Use continuation cursors whenever \
                  a result is truncated, and stop if a call returns an error: a loop that carries on \
-                 without a cursor only fetches the first page again. Print one page per command: your own CLI cuts the middle \
+                 without a cursor only fetches the first page again. Print one page per command, and never two \
+                 results together: your own CLI cuts the middle \
                  out of longer output, and if you see \"tokens truncated\" you have not read that \
-                 part, so fetch it again in smaller pieces. Their paths are relative to the reviewed repository root. \
+                 part, so fetch it again in smaller pieces. To see a page of the change again, repeat \
+                 the call that returned it: its cursor normally still works. If a cursor is refused, the \
+                 error says how to go on; a lost page is not a reason to report yourself blocked. Their paths are relative to the reviewed repository root. \
                  {shell}"
             );
             if diff_supplied {

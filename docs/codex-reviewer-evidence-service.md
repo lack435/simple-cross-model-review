@@ -200,8 +200,11 @@ small defaults:
 
 Every result reports `complete`, `truncated`, and a continuation cursor. A cap can reduce an
 answer, but it cannot silently label a prefix as the whole result. Cursors are opaque,
-single-use server-held state whose token carries the per-turn nonce and whose stored page is
-bound to one operation. Continuations accept only the cursor and a page-size limit, so callers
+server-held state whose token carries the per-turn nonce and whose stored page is
+bound to one operation. A cursor of the change itself (`repository_diff` on git, and
+`repository_change`) can be used again, because the reviewer's client can cut a page the server
+already delivered (issue #246); the last four finished diffs are kept for that. Every other cursor
+is single-use. Continuations accept only the cursor and a page-size limit, so callers
 cannot replace the original root, query, or revision while paging the captured result.
 
 ### 3. Shared evidence core, VCS-specific providers

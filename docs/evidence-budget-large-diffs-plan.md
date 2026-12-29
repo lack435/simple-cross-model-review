@@ -40,7 +40,8 @@ wrong (round-1 f5).
 **It is repeated walks.** The reported 95 pages for a 9-to-18-page diff is four to ten complete
 re-walks, and the pool funds every one of them. Three mechanisms drive that:
 
-- **A lost page costs a full re-walk, and cannot be retried.** `diff_cursor`
+- **A lost page costs a full re-walk, and cannot be retried** (as it was when this was written:
+  item 3 below fixed the refused page, and issue #246 made these cursors reusable). `diff_cursor`
   (`src/evidence/core.rs:1478`) consumes its cursor via `take_cursor` (`1816`) *before* the
   response-size and cumulative-byte checks at `702-720`, and cursors are single-use. A page
   refused by the byte cap, or whose response is lost to Codex's 30 s client timer, destroys the
@@ -213,7 +214,8 @@ What that requires:
 
   **Operation lifecycle**, so a `DiffOp` does not outlive its use (round-3 f7):
 
-  - terminal page commits → drop the op;
+  - terminal page commits → drop the op (since issue #246, a diff of several pages is kept until
+    four later ones have finished, and its cursors can be used again);
   - a first page rolls back → drop the op;
   - a continuation rolls back → keep it, since the restored cursor still needs it;
   - a fresh canonical pull whose digest matches a live op shares that op's `Arc<str>` rather than
